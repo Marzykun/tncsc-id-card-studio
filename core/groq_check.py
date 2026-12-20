@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 
 from PIL import Image, ImageDraw
 
+from core.places import snap_record
 from schema import normalize_record
 
 ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
@@ -81,6 +82,21 @@ def _ask(api_key: str, image_url: str, prompt: str, model: str, timeout: float =
     raise RuntimeError("unreachable")
 
 
+def check_key(api_key: str, model: str = MODEL, timeout: float = 10) -> str:
+    """"" if the key works and the model is offered, else a sentence for the operator. Free: no tokens used."""
+    request = Request(ENDPOINT.rsplit("/", 2)[0] + "/models", headers={
+        "Authorization": f"Bearer {api_key}", "User-Agent": "id-card-studio/1.0"})
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            models = {m.get("id") for m in json.load(response).get("data", [])}
+    except HTTPError as error:
+        return "Groq rejected this key. Copy it again from console.groq.com/keys." if error.code in (401, 403) \
+            else f"Groq answered with error {error.code}. Try again in a minute."
+    except (URLError, TimeoutError, OSError, ValueError):
+        return "Could not reach Groq. Check the internet connection and try again."
+    return "" if model in models else f"The key works, but Groq no longer offers {model}. Set GROQ_MODEL to a vision model."
+
+
 def recheck(image: Image.Image, record: dict, metadata: dict, api_key: str, model: str = MODEL,
             ask=_ask) -> tuple[dict, dict]:
     """Return (record, metadata) with low-confidence text fields cross-checked online, in one request."""
@@ -119,7 +135,9 @@ def recheck(image: Image.Image, record: dict, metadata: dict, api_key: str, mode
     except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, AttributeError) as error:
         detail = error.read().decode(errors="replace")[:200] if isinstance(error, HTTPError) else str(error)
         report["error"] = f"{type(error).__name__}: {detail}"
-    return normalize_record(record), {**metadata, "confidence": confidence, "online_check": report}
+    record = normalize_record(record)
+    snap_record(record)  # Groq can misspell Tamil place names too
+    return record, {**metadata, "confidence": confidence, "online_check": report}
 
 
 def _apply(record: dict, confidence: dict, report: dict, field: str, text: str) -> None:

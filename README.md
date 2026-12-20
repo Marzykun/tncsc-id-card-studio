@@ -22,6 +22,12 @@ http://127.0.0.1:8765/ and the backend stops when the window closes.
 3. **Save print-ready PDF**, or the front/back PNGs. PDF pages are exactly 53.98 x 85.60 mm; PNGs are
    638 x 1011 px at 300 DPI.
 
+**Batch of forms:** pick or drop several forms at once. The first is read; after checking it, click
+**Add to sheet + next form** and the next one opens (**Skip to next form** leaves one out). The
+**Print sheet** panel lists the cards; **Save sheet PDF** makes A4 pages with 9 cards each, a page of
+fronts followed by a page of their backs, laid out for double-sided printing flipped on the long edge.
+Reading the same ECPF number again replaces its card on the sheet.
+
 Packer cards turn green automatically; other roles can be blue or red. Session data, crops and exports
 stay in `output/`.
 
@@ -33,6 +39,11 @@ Everything runs on this computer by default.
   `models/rec`, checksums verified at load) with ONNX Runtime on the CPU.
 - `core/extractor.py` finds the printed labels (NAME, ECPF NO, ...) and binds the handwriting next to each,
   for both the Chennai North and Chennai South layouts. Photo and signature crops are found automatically.
+- Misread taluk and district names are snapped to the nearest real Tamil Nadu name
+  (`core/places.py`), only when one name is clearly closest. Spelling variants such as THIRUVARUR /
+  TIRUVARUR are left as written; street and village lines are never changed.
+- Digit checks: the Aadhaar checksum (Verhoeff) catches any single misread or swapped digit and blocks
+  export. Mobile numbers not starting 6-9 and pincodes outside 600001-643999 are marked Check.
 - Every field gets a confidence. Below **0.96** the UI marks it **Check**: on the 16 sample forms, values
   under that line were wrong two times in three, values above it 1 time in 33.
 
@@ -43,7 +54,7 @@ corrected. Tamil script is not read.
 ### Optional: online double-check (Groq)
 
 Open **Online double-check** in the app and paste a free key from https://console.groq.com/keys (or set
-`GROQ_API_KEY`). The key is stored only in `output/groq.json`.
+`GROQ_API_KEY`). The key is tested with Groq when you save it, and stored only in `output/groq.json`.
 
 When it is on, after the local reading the fields marked Check among **name, designation, blood group
 and address** are cropped, stacked into one image and sent to a Groq vision model
@@ -66,7 +77,7 @@ The sample forms and their transcriptions contain real employee data, so `inputs
 
 | | Name exact | Name char. errors | Designation | Blood group | Address char. errors* |
 |---|---|---|---|---|---|
-| Local only | 10/16 | 3.7% | 14/16 | 15/16 | 18.3% |
+| Local only | 10/16 | 3.7% | 14/16 | 15/16 | 17.6% |
 | Local + Groq check | 12/16 | 2.2% | 15/16 | 16/16 | 12.3% |
 
 \*15 forms; one address is in Tamil script. Digit fields come from the local reader in both modes.

@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from core.places import snap_record
 from schema import empty_record, normalize_record
 from core.cropper import crop_fraction, detect_signature_crop, ink_mask, prepare_handwriting
 from core.local_ocr import detect_bounds, recognize_line
@@ -306,7 +307,9 @@ def extract_local(image: Image.Image) -> tuple[dict[str, str], dict]:
     # Never silently remove an undecoded character from a numeric identifier.
     for field in unknown:
         normalized[field] = record[field]
+    snapped = snap_record(normalized)
     return normalized, {
+        "snapped": snapped,
         "method": "local",
         "bounds_method": method,
         "bounds_count": len(bounds),

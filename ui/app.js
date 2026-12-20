@@ -39,9 +39,9 @@ let mediaTag = Date.now(), view = "flip", isDemo = false, lastValues = {};
 const overrides = {photo:null, signature:null};
 // Measured on 16 real forms: below 0.96 recognizer confidence, two in three values were wrong; above it, 1 in 33.
 const CHECK_BELOW = 0.96;
-let toCheck = new Set();
+let toCheck = new Set(), okayed = new Set();  // okayed: digit warnings the operator confirmed
 function flagLowConfidence(extraction){
-  const conf = (extraction && extraction.confidence) || {};
+  const conf = (extraction && extraction.confidence) || {}; okayed.clear();
   toCheck = new Set(Object.keys(conf).filter(k => conf[k] < CHECK_BELOW && el(k) && el(k).value.trim()));
   validate();
 }
@@ -323,12 +323,23 @@ function syncOverrideUI(){
    ============================================================ */
 function formRecord(){return Object.fromEntries(FIELDS.map(key => [key, el(key).value]));}
 function setRecord(record){current = record; for(const key of FIELDS) el(key).value = record[key] ?? ""; updateColorControl(); validate(); renderCards(); schedulePreview();}
+// Verhoeff tables: the 12th Aadhaar digit is a checksum that catches any single misread digit.
+const VD = [[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],[4,0,1,2,3,9,5,6,7,8],[5,9,8,7,6,0,4,3,2,1],[6,5,9,8,7,1,0,4,3,2],[7,6,5,9,8,2,1,0,4,3],[8,7,6,5,9,3,2,1,0,4],[9,8,7,6,5,4,3,2,1,0]];
+const VP = [[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4],[5,8,0,3,7,9,6,1,4,2],[8,9,1,6,0,4,3,5,2,7],[9,4,5,3,1,2,6,8,7,0],[4,2,8,6,5,7,3,9,0,1],[2,7,9,3,8,0,6,4,1,5],[7,0,4,6,9,1,3,2,5,8]];
+function aadhaarOk(n){let c = 0; [...n].reverse().forEach((d, i) => {c = VD[c][VP[i % 8][+d]];}); return /^[2-9]/.test(n) && c === 0;}
+// Unusual but possible values: shown as Check, not blocked (a landline or an out-of-state address).
+function digitWarning(key, v){
+  if(/^contact_no[12]$/.test(key) && !/^[6-9]/.test(v)) return "Mobile numbers start with 6, 7, 8 or 9. Check the first digit, then click to confirm.";
+  if(key === "address_pincode" && !(+v >= 600001 && +v <= 643999)) return "Tamil Nadu pincodes are 600001 to 643999. Check the digits, then click to confirm.";
+  return "";
+}
 function validField(key, value){
   if(value.includes("\uFFFD")) return "Review OCR";
   if(!value) return key === "contact_no2" ? "optional" : "required";
   if(["ecpf_no","address_pincode","contact_no1","contact_no2","aadhaar_no"].includes(key)){
     const size = {ecpf_no:6,address_pincode:6,contact_no1:10,contact_no2:10,aadhaar_no:12}[key];
-    return new RegExp(`^\\d{${size}}$`).test(value) ? "valid" : `${size} digits`;
+    if(!new RegExp(`^\\d{${size}}$`).test(value)) return `${size} digits`;
+    return key === "aadhaar_no" && !aadhaarOk(value) ? "Misread digit" : "valid";
   }
   if(key === "dob"){
     const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value); if(!m) return "DD/MM/YYYY";
@@ -343,15 +354,16 @@ function validate(){
   for(const key of FIELDS){
     const badge = el(`badge-${key}`); if(!badge) continue;
     const result = validField(key, r[key].trim());
-    const check = result === "valid" && toCheck.has(key);
+    const warning = result === "valid" && !okayed.has(key) ? digitWarning(key, r[key].trim()) : "";
+    const check = result === "valid" && (toCheck.has(key) || !!warning);
     const text = check ? "Check" : result === "valid" ? "✓ OK" : result === "optional" ? "Optional" : result === "required" ? "Required" : result;
     badge.className = "badge " + (check ? "check" : result === "valid" || result === "optional" ? "valid" : "invalid");
-    badge.title = check ? "The reader was unsure. Compare with the form, then click to confirm." : "";
+    badge.title = result === "Misread digit" ? "Not a valid Aadhaar number: the last digit is a checksum and it does not match. Compare each digit with the form." : warning || (check ? "The reader was unsure. Compare with the form, then click to confirm." : "");
     badge.tabIndex = check ? 0 : -1;
     if(badge.textContent !== text){badge.textContent = text; badge.classList.remove("pop"); void badge.offsetWidth; badge.classList.add("pop");}
     if(result !== "valid" && result !== "optional") errors.push(LABELS[key]);
   }
-  const checks = [...toCheck].filter(k => el(`badge-${k}`) && el(`badge-${k}`).classList.contains("check")).length;
+  const checks = FIELDS.filter(k => el(`badge-${k}`) && el(`badge-${k}`).classList.contains("check")).length;
   el("check-count").textContent = errors.length ? `${errors.length} to fix` : checks ? `${checks} to check` : "All reviewed";
   el("check-count").dataset.tone = errors.length ? "fix" : checks ? "check" : "ok";
   const panel = el("issue-panel");
@@ -375,9 +387,9 @@ function drawForm(){
       if(view === "flip" && key === "photo_path") setSide("front");
     });
     input.addEventListener("blur", () => setActive(null));
-    input.addEventListener("input", () => {dirty = true; editVersion++; toCheck.delete(key); validate(); renderCards(key); schedulePreview(); scheduleSave();});
+    input.addEventListener("input", () => {dirty = true; editVersion++; toCheck.delete(key); okayed.delete(key); validate(); renderCards(key); schedulePreview(); scheduleSave();});
     const badge = document.createElement("span"); badge.id = `badge-${key}`; badge.className = "badge";
-    const confirm = () => {if(badge.classList.contains("check")){toCheck.delete(key); validate();}};
+    const confirm = () => {if(badge.classList.contains("check")){toCheck.delete(key); okayed.add(key); validate();}};
     badge.addEventListener("click", confirm);
     badge.addEventListener("keydown", e => {if(e.key === "Enter" || e.key === " "){e.preventDefault(); confirm();}});
     row.append(input, badge); group.append(label, row); form.append(group);
@@ -435,7 +447,7 @@ async function setColor(value){
 function syncOnline(on){
   el("online-state").textContent = on ? "On" : "Off"; el("online-state").toggleAttribute("data-on", on);
   el("privacy-line").textContent = on ? "Online double-check on · unsure text fields are sent to Groq" : "Works offline · forms never leave this computer";
-  el("groq-remove").hidden = !on; el("groq-save").querySelector(".btn-label").textContent = on ? "Replace key" : "Turn on";
+  el("groq-remove").hidden = !on; document.querySelector(".online-help").hidden = on; el("groq-save").querySelector(".btn-label").textContent = on ? "Replace key" : "Turn on";
 }
 async function setGroqKey(key){
   try{
@@ -455,9 +467,42 @@ async function loadState(){
   const response = await fetch("/api/state"); const data = await response.json();
   REGIONS = data.regions; hasScan = data.has_scan; cardColor = data.card_color || "blue"; syncOnline(data.groq);
   setRecord(data.record); updateColorControl(); setCrops(data); refreshMedia();
-  el("sample").disabled = !data.has_sample;
+  el("sample").disabled = !data.has_sample; syncSheet(data.batch);
   flagLowConfidence(data.extraction);
   if(data.extraction.warning) note(data.extraction.warning);
+}
+/* ---------- batch: several forms in, one print sheet out ---------- */
+let queue = [], queueTotal = 0;
+function syncQueue(){
+  el("queue-state").hidden = queueTotal < 2; el("queue-skip").hidden = !queue.length;
+  el("queue-state").textContent = `Form ${queueTotal - queue.length} of ${queueTotal}`;
+  el("sheet-add").querySelector(".btn-label").textContent = queue.length ? "Add to sheet + next form" : "Add to print sheet";
+}
+function openFiles(files){
+  files = [...files].filter(f => /\.(jpe?g|png|pdf)$/i.test(f.name));
+  if(!files.length){toast("Choose JPG, PNG or PDF forms."); return;}
+  queue = files.slice(1); queueTotal = files.length; syncQueue();
+  withState(el("file").closest(".button"), () => importFile(files[0]));
+}
+function nextForm(){if(!queue.length) return false; const file = queue.shift(); syncQueue(); return importFile(file);}
+function syncSheet(batch){
+  batch = batch || [];
+  el("sheet-count").textContent = batch.length ? `${batch.length} card${batch.length > 1 ? "s" : ""}` : "Empty";
+  el("sheet-list").innerHTML = batch.map((c, i) => `<li><span>${esc(c.name)} · ${esc(c.ecpf_no)}</span><button type="button" class="linkish" data-i="${i}" aria-label="Remove ${esc(c.name)} from the sheet">Remove</button></li>`).join("");
+  el("sheet-pdf").disabled = el("sheet-clear").disabled = !batch.length;
+}
+async function sheetCall(path, data){
+  try{const result = await (await api(path, data)).json(); syncSheet(result.batch); return result;}
+  catch(error){status(error.message); toast(error.message); return null;}
+}
+async function addToSheet(){
+  if(!validate()){status("Correct fields before adding"); toast("Fix the highlighted fields first."); return false;}
+  clearTimeout(saveTimer); await save(true).catch(() => {});
+  const result = await sheetCall("/api/batch/add", {}); if(!result) return false;
+  toast(`Added ${result.record.name} to the print sheet`);
+  if(queue.length) nextForm();
+  else if(queueTotal > 1){status("Batch finished: save the sheet PDF"); queueTotal = 0; syncQueue();}
+  return true;
 }
 async function importFile(file){
   status("Importing scan…");
@@ -520,9 +565,9 @@ async function extract(){
   finally{el("employee-form").inert = false;}
 }
 async function exportFile(kind){
-  if(!validate()){status("Correct fields before export"); toast("Fix the highlighted fields before exporting."); return false;}
+  if(kind !== "sheet" && !validate()){status("Correct fields before export"); toast("Fix the highlighted fields before exporting."); return false;}
   try{
-    clearTimeout(saveTimer); await save(true);
+    if(kind !== "sheet"){clearTimeout(saveTimer); await save(true);}
     const response = await api("/api/export", {kind}); const blob = await response.blob();
     const header = response.headers.get("Content-Disposition") || "";
     const filename = /filename="([^"]+)"/.exec(header)?.[1] || "TNCSC_ID_Card";
@@ -550,13 +595,18 @@ loadState().catch(error => status(error.message));
 
 el("designation").addEventListener("input", () => {const old = cardColor; updateColorControl(); if(old !== cardColor) setColor(cardColor); renderCards();});
 el("card-color").addEventListener("change", e => setColor(e.target.value));
-el("file").addEventListener("change", e => {if(e.target.files[0]) withState(e.target.closest(".button"), () => importFile(e.target.files[0]));});
-el("sample").addEventListener("click", e => withState(e.currentTarget, () => importFile({name:"__sample__", arrayBuffer:async () => new ArrayBuffer(0)})));
+el("file").addEventListener("change", e => {if(e.target.files.length) openFiles(e.target.files); e.target.value = "";});
+el("sample").addEventListener("click", e => {queue = []; queueTotal = 0; syncQueue(); withState(e.currentTarget, () => importFile({name:"__sample__", arrayBuffer:async () => new ArrayBuffer(0)}));});
+el("queue-skip").onclick = () => nextForm();
+el("sheet-add").onclick = e => withState(e.currentTarget, addToSheet);
+el("sheet-pdf").onclick = e => withState(e.currentTarget, () => exportFile("sheet"));
+el("sheet-clear").onclick = e => {if(confirm("Remove every card from the print sheet?")) withState(e.currentTarget, () => sheetCall("/api/batch/clear", {}).then(Boolean));};
+el("sheet-list").addEventListener("click", e => {const b = e.target.closest("button[data-i]"); if(b) sheetCall("/api/batch/remove", {index:+b.dataset.i});});
 document.addEventListener("dragover", e => {if([...e.dataTransfer.types].includes("Files")){e.preventDefault(); document.body.classList.add("dropping");}});
 document.addEventListener("dragleave", e => {if(!e.relatedTarget) document.body.classList.remove("dropping");});
 document.addEventListener("drop", e => {
   e.preventDefault(); document.body.classList.remove("dropping");
-  const file = e.dataTransfer.files[0]; if(file) withState(el("file").closest(".button"), () => importFile(file));
+  if(e.dataTransfer.files.length) openFiles(e.dataTransfer.files);
 });
 el("zoom").addEventListener("input", e => {el("scan-wrap").style.width = e.target.value + "%"; el("zoom-value").textContent = e.target.value + "%";});
 el("extract-local").onclick = e => withState(e.currentTarget, extract);

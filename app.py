@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from PIL import Image
 
-from core.card_generator import pdf_bytes, png_bytes, render_back, render_front
+from core.card_generator import pdf_bytes, png_bytes, render_back, render_front, sheet_pdf_bytes
 from core.cropper import (DEFAULT_PHOTO, DEFAULT_SIGNATURE, detect_photo_crop,
                           detect_signature_crop, load_scan, normalize_scan,
                           save_photo, save_signature, save_uploaded_media)
@@ -97,6 +97,25 @@ def _groq_key() -> str:
     return os.environ.get("GROQ_API_KEY", "").strip() or str(saved).strip()
 
 
+def _batch() -> list[dict]:
+    """Cards waiting on the print sheet: [{name, ecpf_no, front, back}], images in OUTPUT/batch."""
+    try:
+        return json.loads((OUTPUT / "batch" / "batch.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def _save_batch(cards: list[dict]) -> None:
+    folder = OUTPUT / "batch"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "batch.tmp").write_text(json.dumps(cards, indent=2, ensure_ascii=False), "utf-8")
+    _replace_file(folder / "batch.tmp", folder / "batch.json")
+    keep = {name for card in cards for name in (card["front"], card["back"])}
+    for image in folder.glob("*.png"):
+        if image.name not in keep:
+            image.unlink(missing_ok=True)
+
+
 def _state_payload() -> dict:
     return {"record": state["record"], "photo_crop": state["photo_crop"],
             "signature_crop": state["signature_crop"], "extraction": state["extraction"],
@@ -104,7 +123,8 @@ def _state_payload() -> dict:
             "has_scan": state["scan"] is not None, "has_sample": SAMPLE.exists(),
             "regions": state.get("regions") or _default_regions(),
             "groq": bool(_groq_key()),
-            "issues": validate_record(state["record"])}
+            "issues": validate_record(state["record"]),
+            "batch": [{"name": c["name"], "ecpf_no": c["ecpf_no"]} for c in _batch()]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -306,6 +326,8 @@ class Handler(BaseHTTPRequestHandler):
                 key = str(json.loads(body).get("key", "")).strip()
                 if key and not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", key):
                     raise ValueError("That does not look like a Groq API key")
+                if key and (problem := groq_check.check_key(key)):
+                    raise ValueError(problem)
                 with lock:
                     target = OUTPUT / "groq.json"
                     if key:
@@ -352,19 +374,54 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"front": "data:image/png;base64," + __import__("base64").b64encode(front).decode(),
                                  "back": "data:image/png;base64," + __import__("base64").b64encode(back).decode(),
                                  "card_color": card_color})
+            elif path == "/api/batch/add":
+                with lock:
+                    if (sides := self._render_current()) is None:
+                        return
+                    tag = secrets.token_hex(4)
+                    (OUTPUT / "batch").mkdir(parents=True, exist_ok=True)
+                    for side, image in zip(("front", "back"), sides):
+                        image.save(OUTPUT / "batch" / f"{tag}_{side}.png", format="PNG")
+                    record = state["record"]
+                    # The same employee read twice replaces the earlier card instead of printing two.
+                    cards = [c for c in _batch() if c["ecpf_no"] != record["ecpf_no"]]
+                    cards.append({"name": record["name"], "ecpf_no": record["ecpf_no"],
+                                  "front": f"{tag}_front.png", "back": f"{tag}_back.png"})
+                    _save_batch(cards)
+                    self._json(200, _state_payload())
+            elif path == "/api/batch/remove":
+                index = int(json.loads(body).get("index", -1))
+                with lock:
+                    cards = _batch()
+                    if not 0 <= index < len(cards):
+                        raise ValueError("That card is no longer on the sheet")
+                    del cards[index]
+                    _save_batch(cards)
+                    self._json(200, _state_payload())
+            elif path == "/api/batch/clear":
+                with lock:
+                    _save_batch([])
+                    self._json(200, _state_payload())
+            elif path == "/api/export" and json.loads(body).get("kind") == "sheet":
+                with lock:
+                    cards = _batch()
+                    if not cards:
+                        raise ValueError("Add at least one card to the print sheet first")
+                    sides = []
+                    for card in cards:
+                        with Image.open(OUTPUT / "batch" / card["front"]) as front, \
+                                Image.open(OUTPUT / "batch" / card["back"]) as back:
+                            sides.append((front.copy(), back.copy()))
+                    payload, filename = sheet_pdf_bytes(sides), "TNCSC_ID_Cards_Sheet.pdf"
+                    (OUTPUT / filename).write_bytes(payload)
+                self._response(200, payload, "application/pdf", filename)
             elif path == "/api/export":
                 data = json.loads(body)
                 kind = data.get("kind")
                 with lock:
-                    issues = validate_record(state["record"])
-                    if issues:
-                        self._json(422, {"error": "Correct the highlighted fields before export", "issues": issues})
+                    if (sides := self._render_current()) is None:
                         return
-                    color = state["card_color"]
-                    if "PACKER" in state["record"]["designation"].upper():
-                        color = state["card_color"] = "green"
-                    front = render_front(state["record"], OUTPUT, color)
-                    back = render_back(state["record"], OUTPUT, color)
+                    front, back = sides
                     if kind == "pdf":
                         payload, mimetype, filename = pdf_bytes(front, back), "application/pdf", "TNCSC_ID_Card.pdf"
                     elif kind == "front_png":
@@ -381,6 +438,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": str(exc)})
         except Exception as exc:
             self._json(500, {"error": f"Operation failed: {exc}"})
+
+    def _render_current(self):
+        """(front, back) of the current card, or None after answering 422 when fields need fixing."""
+        issues = validate_record(state["record"])
+        if issues:
+            self._json(422, {"error": "Correct the highlighted fields before export", "issues": issues})
+            return None
+        color = state["card_color"]
+        if "PACKER" in state["record"]["designation"].upper():
+            color = state["card_color"] = "green"
+        return render_front(state["record"], OUTPUT, color), render_back(state["record"], OUTPUT, color)
 
     def _regenerate_crops(self, allow_empty_signature: bool = False) -> None:
         save_photo(state["scan"], tuple(state["photo_crop"]), OUTPUT / "photo.tmp.png")

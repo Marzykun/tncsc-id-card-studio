@@ -73,6 +73,24 @@ def normalize_record(value: dict) -> dict[str, str]:
     return record
 
 
+# Verhoeff check digit tables (UIDAI uses this for the 12th Aadhaar digit).
+_D = [[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],
+      [4,0,1,2,3,9,5,6,7,8],[5,9,8,7,6,0,4,3,2,1],[6,5,9,8,7,1,0,4,3,2],[7,6,5,9,8,2,1,0,4,3],
+      [8,7,6,5,9,3,2,1,0,4],[9,8,7,6,5,4,3,2,1,0]]
+_P = [[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4],[5,8,0,3,7,9,6,1,4,2],[8,9,1,6,0,4,3,5,2,7],
+      [9,4,5,3,1,2,6,8,7,0],[4,2,8,6,5,7,3,9,0,1],[2,7,9,3,8,0,6,4,1,5],[7,0,4,6,9,1,3,2,5,8]]
+
+
+def aadhaar_ok(number: str) -> bool:
+    """12 digits, not starting 0/1, Verhoeff checksum valid: catches any single misread digit."""
+    if not re.fullmatch(r"[2-9]\d{11}", number):
+        return False
+    check = 0
+    for i, digit in enumerate(reversed(number)):
+        check = _D[check][_P[i % 8][int(digit)]]
+    return check == 0
+
+
 def validate_record(record: dict[str, str]) -> dict[str, str]:
     issues: dict[str, str] = {}
     for key in FIELDS:
@@ -85,6 +103,8 @@ def validate_record(record: dict[str, str]) -> dict[str, str]:
         value = record.get(key, "")
         if value and not re.fullmatch(rf"\d{{{length}}}", value):
             issues[key] = f"Enter {length} digits"
+    if re.fullmatch(r"\d{12}", record.get("aadhaar_no", "")) and not aadhaar_ok(record["aadhaar_no"]):
+        issues["aadhaar_no"] = "Not a valid Aadhaar number: a digit is misread"
     try:
         parsed = dt.datetime.strptime(record.get("dob", ""), "%d/%m/%Y").date()
         if parsed > dt.date.today() or parsed.strftime("%d/%m/%Y") != record.get("dob"):

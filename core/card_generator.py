@@ -240,3 +240,30 @@ def pdf_bytes(front: Image.Image, back: Image.Image) -> bytes:
         pdf.showPage()
     pdf.save()
     return buffer.getvalue()
+
+
+def sheet_pdf_bytes(cards: list[tuple[Image.Image, Image.Image]]) -> bytes:
+    """A4 sheets, 9 cards each: a page of fronts, then a page of backs mirrored for long-edge duplex."""
+    page_w, page_h, card_w, card_h, gap = 210, 297, 53.98, 85.60, 4
+    cols, rows = 3, 3
+    left = (page_w - cols * card_w - (cols - 1) * gap) / 2
+    top = (page_h - rows * card_h - (rows - 1) * gap) / 2
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(page_w * MM_TO_PT, page_h * MM_TO_PT))
+    pdf.setTitle("TNCSC ID cards")
+    for start in range(0, len(cards), cols * rows):
+        chunk = cards[start:start + cols * rows]
+        for side in (0, 1):
+            for i, pair in enumerate(chunk):
+                col, row = i % cols, i // cols
+                if side:
+                    col = cols - 1 - col  # back of a card lands behind its front when the sheet is flipped
+                x = (left + col * (card_w + gap)) * MM_TO_PT
+                y = (page_h - top - card_h - row * (card_h + gap)) * MM_TO_PT
+                pdf.drawImage(ImageReader(pair[side]), x, y, width=card_w * MM_TO_PT, height=card_h * MM_TO_PT)
+                pdf.setStrokeColorRGB(.75, .75, .75)
+                pdf.setLineWidth(.3)
+                pdf.rect(x, y, card_w * MM_TO_PT, card_h * MM_TO_PT)  # cut guide
+            pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()

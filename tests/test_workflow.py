@@ -113,7 +113,7 @@ class WorkflowTests(unittest.TestCase):
                 reviewed.update(name="TEST EMPLOYEE", designation="ASSISTANT", ecpf_no="123456",
                     address_line1="1 TEST STREET", address_line2="TEST AREA", address_taluk="TEST TALUK",
                     address_district="TEST DISTRICT", address_pincode="600001", contact_no1="9876543210",
-                    contact_no2="", blood_group="O +ve", dob="02/05/1971", aadhaar_no="123456789012")
+                    contact_no2="", blood_group="O +ve", dob="02/05/1971", aadhaar_no="234567890124")
                 self.assertEqual(json.loads(post("/api/color", {"card_color": "red"}))["card_color"], "red")
                 post("/api/save", reviewed)
                 preview = json.loads(post("/api/preview", {"record": reviewed, "card_color": "red"}))
@@ -127,6 +127,23 @@ class WorkflowTests(unittest.TestCase):
                 with Image.open(io.BytesIO(post("/api/export", {"kind": "front_png"}))) as image:
                     self.assertEqual(image.size, (WIDTH, HEIGHT))
                     self.assertAlmostEqual(image.info["dpi"][0], 300, places=1)
+                # Batch: same ECPF replaces, sheet PDF is A4 fronts + backs, a bad Aadhaar is refused.
+                self.assertEqual(json.loads(post("/api/batch/add", {}))["batch"],
+                                 [{"name": "TEST EMPLOYEE", "ecpf_no": "123456"}])
+                self.assertEqual(len(json.loads(post("/api/batch/add", {}))["batch"]), 1)
+                post("/api/save", {**reviewed, "ecpf_no": "654321"})
+                post("/api/batch/add", {})
+                sheet = PdfReader(io.BytesIO(post("/api/export", {"kind": "sheet"})))
+                self.assertEqual(len(sheet.pages), 2)
+                self.assertAlmostEqual(float(sheet.pages[0].mediabox.width), 210 * 72 / 25.4, places=1)
+                self.assertEqual(len(list((app.OUTPUT / "batch").glob("*.png"))), 4)
+                self.assertEqual(json.loads(post("/api/batch/remove", {"index": 0}))["batch"][0]["ecpf_no"], "654321")
+                self.assertEqual(json.loads(post("/api/batch/clear", {}))["batch"], [])
+                post("/api/save", {**reviewed, "aadhaar_no": "234567890125"})
+                with self.assertRaises(HTTPError) as refused:
+                    post("/api/batch/add", {})
+                self.assertEqual(refused.exception.code, 422)
+                post("/api/save", reviewed)
                 with call("/assets/card/emblem_left.png") as response:
                     self.assertGreater(len(response.read()), 1000)
                 with self.assertRaises(HTTPError) as missing_asset:
@@ -143,6 +160,16 @@ class WorkflowTests(unittest.TestCase):
                 server.server_close()
                 thread.join()
                 app.OUTPUT, app.state = old_output, old_state
+
+    def test_place_names_and_aadhaar_checksum(self):
+        import runpy
+        from schema import aadhaar_ok
+        runpy.run_module("core.places", run_name="__main__")
+        self.assertTrue(aadhaar_ok("234567890124"))
+        self.assertFalse(aadhaar_ok("234567890125"))  # one digit off
+        self.assertFalse(aadhaar_ok("234567809124"))  # two digits swapped
+        self.assertFalse(aadhaar_ok("134567890124"))  # Aadhaar never starts with 0 or 1
+        self.assertIn("aadhaar_no", validate_record({**empty_record(), "aadhaar_no": "234567890125"}))
 
     def test_groq_double_check_sends_text_crops_only(self):
         import runpy
@@ -217,7 +244,7 @@ class WorkflowTests(unittest.TestCase):
                           address_taluk="TEST TALUK", address_district="TEST DISTRICT",
                           address_pincode="600001", contact_no1="9876543210",
                           blood_group="O +ve", dob="02/05/1971",
-                          aadhaar_no="123456789012", photo_path=str(photo),
+                          aadhaar_no="234567890124", photo_path=str(photo),
                           signature_path=str(signature))
             self.assertEqual(validate_record(record), {})
             front = render_front(record, output)
