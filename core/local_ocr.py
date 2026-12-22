@@ -111,6 +111,8 @@ def alphabet() -> dict[int, str]:
 
 
 def recognize_line(image: Image.Image) -> dict:
+    if min(image.size) < 4:
+        return {"text": "", "confidence": 0.0, "unknown_classes": []}
     probabilities = session("rec").run(recognition_tensor(image))[0][0]
     indices = probabilities.argmax(axis=1)
     chars, scores, unknown = [], [], []
