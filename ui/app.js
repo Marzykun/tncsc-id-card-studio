@@ -17,14 +17,17 @@ const BRANCHES = {
   north: {
     label: "Chennai - North",
     regionLine: "CHENNAI - NORTH",
-    authority: ["DRO / Senior Regional Manager"]
+    authority: ["DRO / Senior Regional Manager"],
+    signature: "signature_north.png" // North's issuing authority signs in green ink
   },
   south: {
     label: "Chennai - South",
     regionLine: "CHENNAI - SOUTH",
-    authority: ["REGIONAL MANAGER /", "DEPUTY COLLECTOR"]
+    authority: ["REGIONAL MANAGER /", "DEPUTY COLLECTOR"],
+    signature: "signature_south.png" // South's issuing authority signs in blue ink
   }
 };
+const BLOOD_GROUPS = ["A +ve","A -ve","B +ve","B -ve","AB +ve","AB -ve","O +ve","O -ve","A1 +ve","A1 -ve","A1B +ve","A1B -ve"];
 const DESIGNATION_GROUPS = [
   {color: "Green", options: [
     ["BILL CLERK", "Bill Clerk (Green)"],
@@ -122,7 +125,7 @@ function frontSVG(){
   <text data-bind="name" class="c-fill" x="170.5" y="339" text-anchor="middle" font-size="21" font-weight="700"></text>
   <text data-bind="designation" class="c-fill" x="170.5" y="373" text-anchor="middle" font-size="21" font-weight="700"></text>
   <text data-bind="ecpf" class="c-fill" x="170.5" y="408" text-anchor="middle" font-size="21" font-weight="700"></text>
-  <image href="${ASSET}default_signature.png" x="212" y="449" width="100" height="40" preserveAspectRatio="xMidYMid meet" style="mix-blend-mode:multiply"/>
+  <image data-bind="auth-signature" href="${ASSET}signature_north.png" x="212" y="449" width="100" height="40" preserveAspectRatio="xMidYMid meet" style="mix-blend-mode:multiply"/>
   <rect class="c-fill" y="491" width="${CARD.w}" height="21"/>
   <text x="196" y="504.5" font-size="12.5" font-weight="700" fill="#fff" textLength="103" lengthAdjust="spacingAndGlyphs">Issuing Authority</text>
   <text data-bind="authority-1" class="c-fill" x="247" y="524.2" text-anchor="middle" font-size="13.2"></text>
@@ -167,7 +170,16 @@ function backSVG(){
 }
 
 /* text helpers */
-const fmtDob = v => v.replace(/\//g, ".");
+function parseDob(v){
+  const m = /^(\d{1,2})\s*[\/.-]\s*(\d{1,2})\s*[\/.-]\s*(\d{4})$/.exec(String(v || "").trim());
+  if(!m) return null;
+  const d = +m[1], mo = +m[2], y = +m[3];
+  const date = new Date(y, mo - 1, d);
+  if(date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d || date > new Date()) return null;
+  return `${String(d).padStart(2, "0")}/${String(mo).padStart(2, "0")}/${y}`;
+}
+const normalizeDob = v => parseDob(v) ?? String(v || "").trim();
+const fmtDob = v => normalizeDob(v).replace(/\//g, ".");
 const fmtBlood = v => { const m = /^([A-Za-z0-9]+)\s*([+-])\s*ve$/i.exec(v.trim()); return m ? `‘${m[1].toUpperCase()}’ ${m[2]}ve` : v; };
 const fmtAadhaar = v => { const d = v.replace(/\s+/g,""); return /^\d{12}$/.test(d) ? d.replace(/(\d{4})(?=\d)/g,"$1 ") : v; };
 const withComma = s => s.replace(/[,.\s]+$/,"") + ",";
@@ -202,6 +214,8 @@ function renderCards(changedKey){
   const branchCfg = BRANCHES[cardBranch] || BRANCHES.north;
   const branchNode = front.querySelector('[data-bind="branch-line"]');
   if(branchNode) branchNode.textContent = branchCfg.regionLine;
+  const sigNode = front.querySelector('[data-bind="auth-signature"]');
+  if(sigNode) sigNode.setAttribute("href", ASSET + branchCfg.signature);
   const auth1 = front.querySelector('[data-bind="authority-1"]'), auth2 = front.querySelector('[data-bind="authority-2"]');
   if(auth1 && auth2){
     if(branchCfg.authority.length === 1){
@@ -358,8 +372,25 @@ function syncOverrideUI(){
 /* ============================================================
    FORM, VALIDATION, SAVE  (behaviour unchanged)
    ============================================================ */
-function formRecord(){return Object.fromEntries(FIELDS.map(key => [key, el(key).value]));}
-function setRecord(record){current = record; for(const key of FIELDS) el(key).value = record[key] ?? ""; syncDesignationControl(); updateColorControl(); validate(); renderCards(); schedulePreview();}
+function formRecord(){
+  const r = Object.fromEntries(FIELDS.map(key => [key, el(key).value]));
+  r.dob = normalizeDob(r.dob);
+  return r;
+}
+function setBloodGroupValue(value){
+  const select = el("blood_group");
+  if(!select) return;
+  const val = String(value || "").trim();
+  const prevTemp = select.querySelector('option[data-temp="1"]');
+  if(prevTemp) prevTemp.remove();
+  if(val && !BLOOD_GROUPS.includes(val)){
+    const opt = document.createElement("option");
+    opt.value = val; opt.textContent = val; opt.dataset.temp = "1";
+    select.append(opt);
+  }
+  select.value = val;
+}
+function setRecord(record){current = record; for(const key of FIELDS){ if(key === "blood_group") setBloodGroupValue(record[key]); else el(key).value = record[key] ?? ""; } syncDesignationControl(); updateColorControl(); validate(); renderCards(); schedulePreview();}
 function validField(key, value){
   if(value.includes("\uFFFD")) return "Review OCR";
   if(!value) return key === "contact_no2" ? "optional" : "required";
@@ -367,11 +398,7 @@ function validField(key, value){
     const size = {ecpf_no:6,address_pincode:6,contact_no1:10,contact_no2:10,aadhaar_no:12}[key];
     return new RegExp(`^\\d{${size}}$`).test(value) ? "valid" : `${size} digits`;
   }
-  if(key === "dob"){
-    const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value); if(!m) return "DD/MM/YYYY";
-    const date = new Date(+m[3], +m[2]-1, +m[1]);
-    return date.getFullYear() == +m[3] && date.getMonth() == +m[2]-1 && date.getDate() == +m[1] && date <= new Date() ? "valid" : "DD/MM/YYYY";
-  }
+  if(key === "dob") return parseDob(value) ? "valid" : "DD/MM/YYYY";
   if(key === "blood_group") return /^(A1|A1B|AB|A|B|O) [+-]ve$/.test(value) ? "valid" : "A/B/AB/O ±ve";
   return "valid";
 }
@@ -405,11 +432,36 @@ function drawForm(){
       if(view === "flip" && key === "signature_path") setSide("back");
       if(view === "flip" && key === "photo_path") setSide("front");
     });
-    input.addEventListener("blur", () => setActive(null));
+    input.addEventListener("blur", () => {
+      setActive(null);
+      if(key === "dob"){
+        const norm = normalizeDob(input.value);
+        if(norm !== input.value){input.value = norm; validate(); renderCards(key);}
+      }
+    });
     if(key !== "designation"){
       input.addEventListener("input", () => {dirty = true; editVersion++; validate(); renderCards(key); schedulePreview(); scheduleSave();});
     }
     const badge = document.createElement("span"); badge.id = `badge-${key}`; badge.className = "badge";
+    if(key === "blood_group"){
+      const select = document.createElement("select");
+      select.id = key; select.name = key;
+      const blank = document.createElement("option"); blank.value = ""; blank.textContent = "Select blood group…";
+      select.append(blank);
+      for(const bg of BLOOD_GROUPS){
+        const opt = document.createElement("option"); opt.value = bg; opt.textContent = bg;
+        select.append(opt);
+      }
+      select.addEventListener("focus", () => { focusRegion(key); setActive(key); if(view === "flip") setSide("back"); });
+      select.addEventListener("blur", () => setActive(null));
+      select.addEventListener("change", () => {
+        const temp = select.querySelector('option[data-temp="1"]');
+        if(temp && select.value !== temp.value) temp.remove();
+        dirty = true; editVersion++; validate(); renderCards(key); schedulePreview(); scheduleSave();
+      });
+      row.append(select, badge); group.append(label, row); form.append(group);
+      continue;
+    }
     if(key === "designation"){
       const select = document.createElement("select");
       select.id = "designation-select"; select.className = "designation-select";
@@ -554,10 +606,29 @@ async function saveAIKeys(){
     return true;
   }catch(error){status(error.message); return false;}
 }
+function syncOutputDir(data){
+  el("output-dir").value = data.output_dir || "";
+  el("output-dir-hint").textContent = data.output_dir_effective ? `Files are saved to: ${data.output_dir_effective}` : "";
+}
+async function setOutputDir(path){
+  try{
+    const result = await (await api("/api/output-dir", {path})).json();
+    syncOutputDir(result);
+    status("Output folder updated"); toast("Exports will save to that folder.");
+    return true;
+  }catch(error){status(error.message); toast(error.message); return false;}
+}
+async function browseOutputDir(){
+  try{
+    const result = await (await api("/api/choose-folder", {})).json();
+    if(!result.path) return false; // operator cancelled the dialog
+    return setOutputDir(result.path);
+  }catch(error){status(error.message); return false;}
+}
 async function loadState(){
   const response = await fetch("/api/state"); const data = await response.json();
   REGIONS = data.regions; hasScan = data.has_scan; cardColor = data.card_color || "blue"; cardBranch = data.branch || "north";
-  syncAI(data.ai);
+  syncAI(data.ai); syncOutputDir(data);
   setRecord(data.record); updateColorControl(); updateBranchControl(); setCrops(data); refreshMedia();
   if(data.extraction.warning) note(data.extraction.warning);
 }
@@ -632,9 +703,12 @@ async function exportFile(kind){
     const response = await api("/api/export", {kind}); const blob = await response.blob();
     const header = response.headers.get("Content-Disposition") || "";
     const filename = /filename="([^"]+)"/.exec(header)?.[1] || "TNCSC_ID_Card";
+    const savedHeader = response.headers.get("X-Saved-To");
+    const savedTo = savedHeader ? decodeURIComponent(savedHeader) : "";
     const url = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename; anchor.click();
     setTimeout(() => URL.revokeObjectURL(url), 15000);
-    status("Exported to output folder"); toast(`Exported ${filename}`);
+    status(savedTo ? `Saved to ${savedTo}` : "Exported to output folder");
+    toast(savedTo ? `Saved ${filename} to ${savedTo}` : `Exported ${filename}`);
     return true;
   }catch(error){status(error.message); return false;}
 }
@@ -657,6 +731,8 @@ loadState().catch(error => status(error.message));
 el("designation").addEventListener("input", () => {onDesignationEdit();});
 el("card-color").addEventListener("change", e => setColor(e.target.value));
 el("card-branch").addEventListener("change", e => setBranch(e.target.value));
+el("output-dir").addEventListener("change", e => setOutputDir(e.target.value.trim()));
+el("output-dir-browse").onclick = e => withState(e.currentTarget, browseOutputDir);
 el("file").addEventListener("change", e => {if(e.target.files[0]) withState(e.target.closest(".button"), () => importFile(e.target.files[0]));});
 el("zoom").addEventListener("input", e => {el("scan-wrap").style.width = e.target.value + "%"; el("zoom-value").textContent = e.target.value + "%";});
 el("extract-local").onclick = e => withState(e.currentTarget, () => extract("local"));

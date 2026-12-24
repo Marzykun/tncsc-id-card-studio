@@ -23,11 +23,15 @@ BRANCHES = {
         "label": "Chennai - North",
         "region_line": "CHENNAI - NORTH",
         "authority": ("DRO / Senior Regional Manager",),
+        # North's issuing authority signs in green ink.
+        "signature": "signature_north.png",
     },
     "south": {
         "label": "Chennai - South",
         "region_line": "CHENNAI - SOUTH",
         "authority": ("REGIONAL MANAGER /", "DEPUTY COLLECTOR"),
+        # South's issuing authority signs in blue ink.
+        "signature": "signature_south.png",
     },
 }
 
@@ -114,6 +118,39 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, max_width: int, font: ImageFont.
     return lines
 
 
+def _ink_fraction(image: Image.Image, y: int, step: int) -> float:
+    pixels = image.load()
+    xs = range(0, image.width, step)
+    inked = sum(
+        1 for x in xs
+        if (p := pixels[x, y])[3] > 40 and not (p[0] > 235 and p[1] > 235 and p[2] > 235)
+    )
+    return inked / len(xs) if xs else 0.0
+
+
+def _clean_signature(image: Image.Image) -> Image.Image:
+    """Make a signature scan paste cleanly onto the card.
+
+    Some signature scans have a solid underline/baseline bar drawn across
+    the bottom of the image (it renders as a black rectangle beneath the
+    signature once composited). This trims any such full-width bar and
+    turns a plain white background transparent, so only the ink shows.
+    """
+    rgba = image.convert("RGBA")
+    width, height = rgba.size
+    step = max(1, width // 120)
+    bottom = height
+    while bottom > height * 0.5 and _ink_fraction(rgba, bottom - 1, step) > 0.75:
+        bottom -= 1
+    if bottom < height:
+        rgba = rgba.crop((0, 0, width, bottom))
+    rgba.putdata([
+        (r, g, b, 0) if (a and r > 235 and g > 235 and b > 235) else (r, g, b, a)
+        for r, g, b, a in rgba.getdata()
+    ])
+    return rgba
+
+
 def _safe_asset(path: str, output_dir: Path) -> Image.Image | None:
     if not path:
         return None
@@ -128,7 +165,7 @@ def _safe_asset(path: str, output_dir: Path) -> Image.Image | None:
 
 
 def _fmt_dob(value: str) -> str:
-    return value.replace("/", ".")
+    return re.sub(r"\s*[/-]\s*", ".", value.strip())
 
 
 def _fmt_blood(value: str) -> str:
@@ -194,12 +231,17 @@ def render_front(record: dict[str, str], output_dir: Path,
             _center(draw, value, y, WIDTH - 44, size, primary)
             y += 61
 
+    # Issuing-authority signature: North signs in green ink, South in blue.
+    # An explicit authority_signature.png (if ever placed) still wins, then
+    # the branch's own signature, then the generic fallback.
     auth_sig = assets / "authority_signature.png"
+    if not auth_sig.is_file():
+        auth_sig = assets / "card" / branch_cfg.get("signature", "")
     if not auth_sig.is_file():
         auth_sig = assets / "card" / "default_signature.png"
     if auth_sig.is_file():
         with Image.open(auth_sig) as source:
-            sig = source.convert("RGBA")
+            sig = _clean_signature(source)
         sig.thumbnail((182, 72), Image.Resampling.LANCZOS)
         image.paste(sig, (WIDTH - sig.width - 52, 818), sig)
 
@@ -215,7 +257,6 @@ def render_front(record: dict[str, str], output_dir: Path,
         for idx, line in enumerate(auth_lines):
             draw.text((WIDTH - 140, bar_y + 45 + idx * 24), line,
                       fill=primary, font=_font(19, True), anchor="mt")
-    draw.rectangle((7, 7, WIDTH - 8, HEIGHT - 8), outline="#242424", width=3)
     return image
 
 
@@ -273,7 +314,6 @@ def render_back(record: dict[str, str], output_dir: Path,
     draw.text((WIDTH // 2, 947),
               "Card is on the Card Holder It is not Transferable",
               fill="white", font=_font(20, True), anchor="mt")
-    draw.rectangle((7, 7, WIDTH - 8, HEIGHT - 8), outline="#242424", width=3)
     return image
 
 

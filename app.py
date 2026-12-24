@@ -5,13 +5,14 @@ import argparse
 import io
 import json
 import os
+import re
 import secrets
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 
 from PIL import Image
 
@@ -37,7 +38,8 @@ def _default_regions() -> dict:
 
 state = {"record": empty_record(), "scan": None, "photo_crop": list(DEFAULT_PHOTO),
          "signature_crop": list(DEFAULT_SIGNATURE), "extraction": {}, "card_color": "blue",
-         "branch": "north", "regions": _default_regions(), "generation": 0}
+         "branch": "north", "regions": _default_regions(), "generation": 0,
+         "output_dir": ""}
 ai_keys = {"nvidia": "", "gemini": ""}
 
 
@@ -65,6 +67,7 @@ def _save_state() -> None:
         "photo_crop": state["photo_crop"], "signature_crop": state["signature_crop"],
         "extraction": state["extraction"], "card_color": state["card_color"],
         "branch": state.get("branch", "north"),
+        "output_dir": state.get("output_dir", ""),
         "regions": state.get("regions") or _default_regions()}}
     for name, value in values.items():
         temporary = OUTPUT / (name + ".tmp")
@@ -93,9 +96,56 @@ def _load_state() -> None:
             state["card_color"] = session.get("card_color", state["card_color"])
             branch = session.get("branch", state.get("branch", "north"))
             state["branch"] = branch if branch in BRANCHES else "north"
+            state["output_dir"] = session.get("output_dir", state.get("output_dir", ""))
             state["regions"] = session.get("regions", state.get("regions") or _default_regions())
         except (ValueError, KeyError):
             pass
+
+
+def _export_stem(name: str) -> str:
+    """Safe filename stem derived from the employee name."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "").strip())
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"\._+|_+\.", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    return cleaned or "TNCSC_ID_Card"
+
+
+def _resolve_output_dir() -> Path:
+    """Where exported PDFs/PNGs are written: the operator's chosen folder
+    when one is set and usable, otherwise the app's own output folder."""
+    custom = str(state.get("output_dir") or "").strip()
+    if custom:
+        try:
+            candidate = Path(custom).expanduser()
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".tncsc_write_test"
+            probe.write_bytes(b"")
+            probe.unlink(missing_ok=True)
+            return candidate
+        except OSError:
+            pass
+    return OUTPUT
+
+
+def _browse_for_folder(initial: str = "") -> str:
+    """Open a native Windows folder picker and return the chosen path, or
+    '' if the operator cancelled."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        selected = filedialog.askdirectory(
+            initialdir=initial or str(OUTPUT),
+            title="Choose a folder for exported ID cards",
+            mustexist=True,
+        )
+    finally:
+        root.destroy()
+    return selected or ""
 
 
 def _state_payload() -> dict:
@@ -104,6 +154,8 @@ def _state_payload() -> dict:
             "card_color": state["card_color"], "branch": state.get("branch", "north"),
             "has_scan": state["scan"] is not None,
             "ai": _ai_status(),
+            "output_dir": state.get("output_dir", ""),
+            "output_dir_effective": str(_resolve_output_dir()),
             "regions": state.get("regions") or _default_regions(),
             "issues": validate_record(state["record"])}
 
@@ -115,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _response(self, status: int, body: bytes, content_type: str,
-                  download: str | None = None) -> None:
+                  download: str | None = None, saved_to: str | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -124,6 +176,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{download}"')
+        if saved_to:
+            # Header values must be Latin-1; percent-encode so any Unicode
+            # folder name survives the round trip. The UI decodes it back.
+            self.send_header("X-Saved-To", quote(saved_to, safe=""))
+            self.send_header("Access-Control-Expose-Headers", "X-Saved-To")
         self.end_headers()
         self.wfile.write(body)
 
@@ -343,6 +400,31 @@ class Handler(BaseHTTPRequestHandler):
                     state["branch"] = requested
                     _save_state()
                     self._json(200, _state_payload())
+            elif path == "/api/output-dir":
+                requested = str(json.loads(body).get("path", "")).strip()
+                with lock:
+                    if requested:
+                        candidate = Path(requested).expanduser()
+                        try:
+                            candidate.mkdir(parents=True, exist_ok=True)
+                            probe = candidate / ".tncsc_write_test"
+                            probe.write_bytes(b"")
+                            probe.unlink(missing_ok=True)
+                        except OSError as exc:
+                            raise ValueError(f"Can't save to that folder: {exc.strerror or exc}")
+                        state["output_dir"] = str(candidate.resolve())
+                    else:
+                        state["output_dir"] = ""
+                    _save_state()
+                    self._json(200, _state_payload())
+            elif path == "/api/choose-folder":
+                with lock:
+                    current_dir = state.get("output_dir", "") or str(OUTPUT)
+                try:
+                    chosen = _browse_for_folder(current_dir)
+                except Exception as exc:
+                    raise ValueError(f"Couldn't open the folder browser: {exc}")
+                self._json(200, {"path": chosen})
             elif path == "/api/preview":
                 data = json.loads(body)
                 with lock:
@@ -373,16 +455,23 @@ class Handler(BaseHTTPRequestHandler):
                     branch = state.get("branch", "north")
                     front = render_front(state["record"], OUTPUT, color, branch=branch)
                     back = render_back(state["record"], OUTPUT, color)
+                    stem = _export_stem(state["record"].get("name", ""))
                     if kind == "pdf":
-                        payload, mimetype, filename = pdf_bytes(front, back), "application/pdf", "TNCSC_ID_Card.pdf"
+                        payload, mimetype, filename = pdf_bytes(front, back), "application/pdf", f"{stem}.pdf"
                     elif kind == "front_png":
-                        payload, mimetype, filename = png_bytes(front), "image/png", "TNCSC_ID_Card_Front.png"
+                        payload, mimetype, filename = png_bytes(front), "image/png", f"{stem}-front.png"
                     elif kind == "back_png":
-                        payload, mimetype, filename = png_bytes(back), "image/png", "TNCSC_ID_Card_Back.png"
+                        payload, mimetype, filename = png_bytes(back), "image/png", f"{stem}-back.png"
                     else:
                         raise ValueError("Unknown export type")
-                    (OUTPUT / filename).write_bytes(payload)
-                self._response(200, payload, mimetype, filename)
+                    (OUTPUT / filename).write_bytes(payload)  # session copy, always kept
+                    save_dir = _resolve_output_dir()
+                    if save_dir != OUTPUT:
+                        try:
+                            (save_dir / filename).write_bytes(payload)
+                        except OSError:
+                            save_dir = OUTPUT
+                self._response(200, payload, mimetype, filename, saved_to=str(save_dir))
             else:
                 self._json(404, {"error": "Not found"})
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
