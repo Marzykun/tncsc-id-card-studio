@@ -335,7 +335,7 @@ function digitWarning(key, v){
 }
 function validField(key, value){
   if(value.includes("\uFFFD")) return "Review OCR";
-  if(!value) return key === "contact_no2" ? "optional" : "required";
+  if(!value) return key === "contact_no2" || key === "address_taluk" ? "optional" : "required";
   if(["ecpf_no","address_pincode","contact_no1","contact_no2","aadhaar_no"].includes(key)){
     const size = {ecpf_no:6,address_pincode:6,contact_no1:10,contact_no2:10,aadhaar_no:12}[key];
     if(!new RegExp(`^\\d{${size}}$`).test(value)) return `${size} digits`;
@@ -371,6 +371,12 @@ function validate(){
   panel.innerHTML = errors.length ? `<strong>${errors.length} fields need review</strong><p>${errors.slice(0,5).join(", ")}${errors.length > 5 ? "…" : ""}</p>` : "<strong>Ready to export</strong><p>Confirm the values against the source form before printing.</p>";
   return errors.length === 0;
 }
+// Next field that still needs the operator, after `key` in form order and wrapping round.
+function focusNextProblem(key){
+  const start = FIELDS.indexOf(key) + 1, order = [...FIELDS.slice(start), ...FIELDS.slice(0, start)];
+  const next = order.find(k => /\b(check|invalid)\b/.test(el(`badge-${k}`).className) && !k.endsWith("_path"));
+  if(next) el(next).focus(); else if(key) el("sheet-add").focus(); else el("name").focus();
+}
 function drawForm(){
   const form = el("employee-form");
   for(const key of FIELDS){
@@ -391,6 +397,7 @@ function drawForm(){
     const badge = document.createElement("span"); badge.id = `badge-${key}`; badge.className = "badge";
     const confirm = () => {if(badge.classList.contains("check")){toCheck.delete(key); okayed.add(key); validate();}};
     badge.addEventListener("click", confirm);
+    input.addEventListener("keydown", e => {if(e.key === "Enter"){e.preventDefault(); if(!e.repeat){confirm(); focusNextProblem(key);}}});
     badge.addEventListener("keydown", e => {if(e.key === "Enter" || e.key === " "){e.preventDefault(); confirm();}});
     row.append(input, badge); group.append(label, row); form.append(group);
   }
@@ -472,19 +479,34 @@ async function loadState(){
   if(data.extraction.warning) note(data.extraction.warning);
 }
 /* ---------- batch: several forms in, one print sheet out ---------- */
-let queue = [], queueTotal = 0;
+let queue = [], queueTotal = 0, unreadable = [], busy = false;
+function setBusy(on){busy = on; for(const id of ["sheet-add","queue-skip","extract-local"]) el(id).disabled = on;}
 function syncQueue(){
   el("queue-state").hidden = queueTotal < 2; el("queue-skip").hidden = !queue.length;
-  el("queue-state").textContent = `Form ${queueTotal - queue.length} of ${queueTotal}`;
+  el("queue-state").textContent = `Form ${queueTotal - queue.length} of ${queueTotal}${unreadable.length ? ` · ${unreadable.length} could not be opened` : ""}`;
+  el("queue-state").title = unreadable.join(", ");
   el("sheet-add").querySelector(".btn-label").textContent = queue.length ? "Add to sheet + next form" : "Add to print sheet";
 }
 function openFiles(files){
   files = [...files].filter(f => /\.(jpe?g|png|pdf)$/i.test(f.name));
   if(!files.length){toast("Choose JPG, PNG or PDF forms."); return;}
-  queue = files.slice(1); queueTotal = files.length; syncQueue();
-  withState(el("file").closest(".button"), () => importFile(files[0]));
+  if(busy || queue.length){  // mid-batch: join the end of the batch rather than lose either set
+    queue.push(...files); queueTotal = Math.max(queueTotal, 1) + files.length; syncQueue();
+    toast(`${files.length} more form${files.length > 1 ? "s" : ""} added to this batch`); return;
+  }
+  queue = files; queueTotal = files.length; unreadable = [];
+  const button = el("file").closest(".button"); delete button.dataset.state;  // may still show the last tick
+  withState(button, nextForm);
 }
-function nextForm(){if(!queue.length) return false; const file = queue.shift(); syncQueue(); return importFile(file);}
+async function nextForm(){
+  if(busy) return false;
+  while(queue.length){
+    const file = queue.shift(); syncQueue();
+    if(await importFile(file)) return true;
+    unreadable.push(file.name); syncQueue(); toast(`Could not open ${file.name}`);
+  }
+  return false;
+}
 function syncSheet(batch){
   batch = batch || [];
   el("sheet-count").textContent = batch.length ? `${batch.length} card${batch.length > 1 ? "s" : ""}` : "Empty";
@@ -497,16 +519,29 @@ async function sheetCall(path, data){
 }
 async function addToSheet(){
   if(!validate()){status("Correct fields before adding"); toast("Fix the highlighted fields first."); return false;}
-  clearTimeout(saveTimer); await save(true).catch(() => {});
+  const checks = FIELDS.filter(k => el(`badge-${k}`).classList.contains("check"));
+  if(checks.length && !confirm(`Not confirmed yet: ${checks.map(k => LABELS[k]).join(", ")}.\n\nAdd the card anyway?`)){el(checks[0]).focus(); return false;}
+  clearTimeout(saveTimer);
+  try{await save(true);}catch(error){toast(`Not added, saving failed: ${error.message}`); return false;}  // else the old values would print
   const result = await sheetCall("/api/batch/add", {}); if(!result) return false;
   toast(`Added ${result.record.name} to the print sheet`);
-  if(queue.length) nextForm();
-  else if(queueTotal > 1){status("Batch finished: save the sheet PDF"); queueTotal = 0; syncQueue();}
+  nextForm().then(opened => {
+    if(opened || queueTotal < 2) return;
+    if(unreadable.length) note(`Could not be opened: ${unreadable.join(", ")}`);
+    status("Batch finished: save the sheet PDF"); queueTotal = 0; syncQueue();
+    el("sheet-pdf").focus({preventScroll:true}); el("sheet-pdf").scrollIntoView({block:"center"});
+  });
+  return true;
+}
+async function saveSheet(){
+  if(!await exportFile("sheet")) return false;
+  if(confirm("Sheet PDF saved.\n\nEmpty the print sheet, so the next batch does not print these cards again?")) await sheetCall("/api/batch/clear", {});
   return true;
 }
 async function importFile(file){
-  status("Importing scan…");
+  status("Importing scan…"); setBusy(true);
   try{
+    clearTimeout(saveTimer); await saving.catch(() => {});  // a late save must not land on the new form
     const bytes = await file.arrayBuffer();
     const result = await (await api("/api/import", {bytes, filename:file.name}, true)).json();
     for(const k of ["photo","signature"]){if(overrides[k]) URL.revokeObjectURL(overrides[k]); overrides[k] = null;}
@@ -514,8 +549,10 @@ async function importFile(file){
     REGIONS = result.regions || REGIONS; hasScan = true; dirty = false; cardColor = result.card_color || "blue";
     setRecord(result.record); setCrops(result); refreshMedia(); toCheck = new Set();
     status("Scan ready");
-    return await extract();
+    if(await extract()) focusNextProblem();
+    return true;  // the scan is open even if reading failed; the operator can type the details
   }catch(error){status(error.message); return false;}
+  finally{setBusy(false);}
 }
 function drawCrops(){
   const container = el("crop-controls");
@@ -596,10 +633,10 @@ loadState().catch(error => status(error.message));
 el("designation").addEventListener("input", () => {const old = cardColor; updateColorControl(); if(old !== cardColor) setColor(cardColor); renderCards();});
 el("card-color").addEventListener("change", e => setColor(e.target.value));
 el("file").addEventListener("change", e => {if(e.target.files.length) openFiles(e.target.files); e.target.value = "";});
-el("sample").addEventListener("click", e => {queue = []; queueTotal = 0; syncQueue(); withState(e.currentTarget, () => importFile({name:"__sample__", arrayBuffer:async () => new ArrayBuffer(0)}));});
+el("sample").addEventListener("click", e => {if(busy) return; queue = []; queueTotal = 0; syncQueue(); withState(e.currentTarget, () => importFile({name:"__sample__", arrayBuffer:async () => new ArrayBuffer(0)}));});
 el("queue-skip").onclick = () => nextForm();
 el("sheet-add").onclick = e => withState(e.currentTarget, addToSheet);
-el("sheet-pdf").onclick = e => withState(e.currentTarget, () => exportFile("sheet"));
+el("sheet-pdf").onclick = e => withState(e.currentTarget, saveSheet);
 el("sheet-clear").onclick = e => {if(confirm("Remove every card from the print sheet?")) withState(e.currentTarget, () => sheetCall("/api/batch/clear", {}).then(Boolean));};
 el("sheet-list").addEventListener("click", e => {const b = e.target.closest("button[data-i]"); if(b) sheetCall("/api/batch/remove", {index:+b.dataset.i});});
 document.addEventListener("dragover", e => {if([...e.dataTransfer.types].includes("Files")){e.preventDefault(); document.body.classList.add("dropping");}});

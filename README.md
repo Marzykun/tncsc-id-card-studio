@@ -17,8 +17,8 @@ http://127.0.0.1:8765/ and the backend stops when the window closes.
 1. **Open scanned form** (or drag a JPG, PNG or one-page PDF onto the window). The form is read
    automatically.
 2. Fields marked **Check** were hard to read. Compare them with the scan (clicking a field highlights it
-   on the form), correct them, or click **Check** to confirm the value is right. Red badges must be fixed
-   before export.
+   on the form), correct them, or press **Enter** to confirm the value and jump to the next field that
+   needs attention (clicking **Check** also confirms). Red badges must be fixed before export.
 3. **Save print-ready PDF**, or the front/back PNGs. PDF pages are exactly 53.98 x 85.60 mm; PNGs are
    638 x 1011 px at 300 DPI.
 
@@ -26,7 +26,7 @@ http://127.0.0.1:8765/ and the backend stops when the window closes.
 **Add to sheet + next form** and the next one opens (**Skip to next form** leaves one out). The
 **Print sheet** panel lists the cards; **Save sheet PDF** makes A4 pages with 9 cards each, a page of
 fronts followed by a page of their backs, laid out for double-sided printing flipped on the long edge.
-Reading the same ECPF number again replaces its card on the sheet.
+Files that cannot be opened are skipped and counted. Reading the same ECPF number again replaces its card on the sheet.
 
 Packer cards turn green automatically; other roles can be blue or red. Session data, crops and exports
 stay in `output/`.
@@ -41,9 +41,11 @@ Everything runs on this computer by default.
   for both the Chennai North and Chennai South layouts. Photo and signature crops are found automatically.
 - Misread taluk and district names are snapped to the nearest real Tamil Nadu name
   (`core/places.py`), only when one name is clearly closest. Spelling variants such as THIRUVARUR /
-  TIRUVARUR are left as written; street and village lines are never changed.
+  TIRUVARUR are left as written; a blank district is
+  taken from the end of the address or looked up from the taluk. Every such change is marked Check.
+  Street and village names are never respelled. Taluk is optional (Chennai addresses have none).
 - Digit checks: the Aadhaar checksum (Verhoeff) catches any single misread or swapped digit and blocks
-  export. Mobile numbers not starting 6-9 and pincodes outside 600001-643999 are marked Check.
+  export; a number that passes needs no manual Check. Mobile numbers not starting 6-9 and pincodes outside 600001-643999 are marked Check.
 - Every field gets a confidence. Below **0.96** the UI marks it **Check**: on the 16 sample forms, values
   under that line were wrong two times in three, values above it 1 time in 33.
 
@@ -77,8 +79,8 @@ The sample forms and their transcriptions contain real employee data, so `inputs
 
 | | Name exact | Name char. errors | Designation | Blood group | Address char. errors* |
 |---|---|---|---|---|---|
-| Local only | 10/16 | 3.7% | 14/16 | 15/16 | 17.6% |
-| Local + Groq check | 12/16 | 2.2% | 15/16 | 16/16 | 12.3% |
+| Local only | 10/16 | 3.7% | 15/16 | 15/16 | 14.6% |
+| Local + Groq check (before the place-name clean-up) | 12/16 | 2.2% | 15/16 | 16/16 | 12.3% |
 
 \*15 forms; one address is in Tamil script. Digit fields come from the local reader in both modes.
 TrOCR (small and base, handwritten) and PP-OCRv5 were also tried as local recognizers and scored worse.

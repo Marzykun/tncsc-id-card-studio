@@ -24,12 +24,13 @@ def coerce_record(value: dict) -> dict[str, str]:
 
 def normalize_record(value: dict) -> dict[str, str]:
     record = coerce_record(value)
-    record["designation"] = re.sub(r"\s+", " ", record["designation"].upper())
+    record["designation"] = re.sub(r"\s+", " ", record["designation"].upper()).strip(" .,:")
     record["designation"] = {
         "ASSITANT": "ASSISTANT",
         "ASST": "ASSISTANT",
         "J.A": "JUNIOR ASSISTANT",
         "J:A": "JUNIOR ASSISTANT",
+        "J.:A": "JUNIOR ASSISTANT",
         "JA": "JUNIOR ASSISTANT",
         "JR. ASST": "JUNIOR ASSISTANT",
         "JR ASST": "JUNIOR ASSISTANT",
@@ -37,7 +38,7 @@ def normalize_record(value: dict) -> dict[str, str]:
     }.get(record["designation"], record["designation"])
     for key in ("ecpf_no", "address_pincode", "contact_no1", "contact_no2", "aadhaar_no"):
         record[key] = re.sub(r"\s", "", record[key])
-    record["name"] = re.sub(r"\s+", " ", record["name"].upper())
+    record["name"] = re.sub(r"\s+", " ", record["name"].upper()).strip(" .,:")
     for key in ("address_line1", "address_line2", "address_taluk", "address_district"):
         record[key] = re.sub(r"\s+", " ", record[key].upper())
     blood = re.sub(r"[\s:\"'(),.\ufffd]+", "", record["blood_group"].upper())
@@ -97,7 +98,7 @@ def validate_record(record: dict[str, str]) -> dict[str, str]:
         if "\ufffd" in record.get(key, ""):
             issues[key] = "Correct unsupported OCR characters"
         if key not in record or not str(record[key]).strip():
-            if key not in {"contact_no2"}:
+            if key not in {"contact_no2", "address_taluk"}:  # Chennai addresses have no taluk
                 issues[key] = "Required"
     for key, length in (("ecpf_no", 6), ("address_pincode", 6), ("contact_no1", 10), ("contact_no2", 10), ("aadhaar_no", 12)):
         value = record.get(key, "")

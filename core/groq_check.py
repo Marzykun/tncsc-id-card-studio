@@ -136,7 +136,7 @@ def recheck(image: Image.Image, record: dict, metadata: dict, api_key: str, mode
         detail = error.read().decode(errors="replace")[:200] if isinstance(error, HTTPError) else str(error)
         report["error"] = f"{type(error).__name__}: {detail}"
     record = normalize_record(record)
-    snap_record(record)  # Groq can misspell Tamil place names too
+    snap_record(record, confidence)  # Groq can misspell Tamil place names too
     return record, {**metadata, "confidence": confidence, "online_check": report}
 
 

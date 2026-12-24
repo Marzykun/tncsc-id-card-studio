@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from core.places import snap_record
-from schema import empty_record, normalize_record
+from schema import aadhaar_ok, empty_record, normalize_record
 from core.cropper import crop_fraction, detect_signature_crop, ink_mask, prepare_handwriting
 from core.local_ocr import detect_bounds, recognize_line
 
@@ -66,7 +66,7 @@ def _clean_numeric(value: str, allow_a4: bool = False) -> str:
 def _split_address(lines: list[str]) -> tuple[str, str, str, str, str]:
     joined = ", ".join(lines)
     pincode = ""
-    pin_m = re.search(r"(?<!\d)(6\d{2}\s?\d{3})(?!\d)", joined)
+    pin_m = re.search(r"(?<!\d)(6\d{2}[\s:.\-]?\d{3})(?!\d)", joined)
     if not pin_m:
         pin_m = re.search(r"(?:PIN(?:\s*CODE)?[\s:.\-]*)?\b(6[0-9OolIbA]{2}\s?[0-9OolIbA]{3})\b", joined)
     if not pin_m:
@@ -307,7 +307,9 @@ def extract_local(image: Image.Image) -> tuple[dict[str, str], dict]:
     # Never silently remove an undecoded character from a numeric identifier.
     for field in unknown:
         normalized[field] = record[field]
-    snapped = snap_record(normalized)
+    snapped = snap_record(normalized, confidence)
+    if aadhaar_ok(normalized["aadhaar_no"]):  # checksum proves the reading better than the reader's own score
+        confidence["aadhaar_no"] = 1.0
     return normalized, {
         "snapped": snapped,
         "method": "local",
