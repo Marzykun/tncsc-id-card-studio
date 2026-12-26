@@ -28,12 +28,12 @@ DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 _EXTRACT_PROMPT = (
     "You are extracting employee ID card details from a scanned TNCSC form in Tamil Nadu, India. "
     "Read the handwritten values carefully, ignoring printed field labels, crossed-out text, circled serial numbers, and rubber stamps. "
-    "If any address line is written in Tamil script, transliterate/translate it accurately into English uppercase. "
+    "If any address line is written in Tamil script, transliterate/translate it accurately into English. "
     "Normalize designation abbreviations like J.A / JR. ASST to JUNIOR ASSISTANT and ASSITANT to ASSISTANT. "
     "Return ONLY a JSON object with exact keys: "
     + ", ".join(TEXT_FIELDS)
     + ". Use empty string \"\" for any field not written on the form. "
-    "Format dob as DD/MM/YYYY, blood_group as e.g. 'O +ve' or 'AB +ve', aadhaar_no as 12 digits, ecpf_no and address_pincode as 6 digits, and contact numbers as 10 digits."
+    "Format dob as DD-MM-YYYY, blood_group as e.g. 'O+' or 'AB-', aadhaar_no as 12 digits, ecpf_no and address_pincode as 6 digits, and contact numbers as 10 digits."
 )
 
 _RECORD_SCHEMA = {
@@ -95,8 +95,7 @@ def _extract_gemini_text_and_sources(data: dict) -> tuple[str, list[dict[str, st
     texts: list[str] = []
     sources: list[dict[str, str]] = []
     seen_urls: set[str] = set()
-    steps = data.get("steps") or []
-    for step in steps:
+    for step in data.get("steps") or []:
         if step.get("type") != "model_output":
             continue
         for block in step.get("content") or []:
@@ -181,9 +180,9 @@ def _gemini_verify_address(record: dict[str, str], api_key: str, model: str) -> 
     prompt = (
         "Verify and complete this Tamil Nadu, India employee postal address using Google Search. "
         "Keep door number and street in address_line1 faithful to the input. "
-        "Fix OCR spelling in area/village/post office (address_line2), resolve the official Taluk (address_taluk) and District (address_district), "
-        "and verify or fill the exact 6-digit India Post PIN code (address_pincode). "
-        "Return uppercase values without '(tk)' or '(dt)' suffixes in taluk/district.\n"
+        "Fix OCR spelling in area/village/post office (address_line2), resolve the official Taluk and District, "
+        "and verify or fill the exact 6-digit India Post PIN code. "
+        "Return values without '(tk)' or '(dt)' suffixes.\n"
         f"Input JSON: {json.dumps(addr_input, ensure_ascii=False)}"
     )
     payload = {

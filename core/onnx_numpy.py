@@ -6,8 +6,7 @@ rejected explicitly; this is not a general-purpose ONNX implementation.
 from __future__ import annotations
 
 import struct
-from collections import defaultdict
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -64,9 +63,11 @@ def integers(values):
     return result
 
 
-DTYPES = {1: np.float32, 2: np.uint8, 3: np.int8, 4: np.uint16,
-          5: np.int16, 6: np.int32, 7: np.int64, 9: np.bool_,
-          10: np.float16, 11: np.float64, 12: np.uint32, 13: np.uint64}
+DTYPES = {
+    1: np.float32, 2: np.uint8, 3: np.int8, 4: np.uint16,
+    5: np.int16, 6: np.int32, 7: np.int64, 9: np.bool_,
+    10: np.float16, 11: np.float64, 12: np.uint32, 13: np.uint64,
+}
 
 
 def tensor(data):
@@ -136,8 +137,10 @@ def load_graph(path):
 
 def _pads(shape, kernel, strides, attrs):
     if attrs.get("auto_pad") in ("SAME_UPPER", "SAME_LOWER"):
-        total = [max(0, ((s + t - 1) // t - 1) * t + k - s)
-                 for s, k, t in zip(shape[-2:], kernel, strides)]
+        total = [
+            max(0, ((s + t - 1) // t - 1) * t + k - s)
+            for s, k, t in zip(shape[-2:], kernel, strides)
+        ]
         before = [p // 2 for p in total]
         if attrs["auto_pad"] == "SAME_LOWER":
             before = [(p + 1) // 2 for p in total]
@@ -162,7 +165,7 @@ def convolution(x, weights, bias, attrs):
     elif groups == 1:
         n, c, h, w, kh, kw = windows.shape
         patches = np.ascontiguousarray(windows.transpose(0, 2, 3, 1, 4, 5))
-        result = (patches.reshape(-1, c * kh * kw) @ weights.reshape(weights.shape[0], -1).T)
+        result = patches.reshape(-1, c * kh * kw) @ weights.reshape(weights.shape[0], -1).T
         result = result.reshape(n, h, w, -1).transpose(0, 3, 1, 2)
     else:
         raise ValueError(f"Unsupported convolution group count: {groups}")
@@ -179,18 +182,22 @@ def _pool(x, attrs, average=False):
     if any(pads):
         if average:
             raise ValueError("Padded average pooling is not used by the bundled models")
-        x = np.pad(x, ((0, 0), (0, 0), (pads[0], pads[2]), (pads[1], pads[3])),
-                   constant_values=-np.inf)
+        x = np.pad(
+            x,
+            ((0, 0), (0, 0), (pads[0], pads[2]), (pads[1], pads[3])),
+            constant_values=-np.inf,
+        )
     windows = np.lib.stride_tricks.sliding_window_view(x, kernel, axis=(-2, -1))
     windows = windows[:, :, ::strides[0], ::strides[1]]
     return (windows.mean if average else windows.max)(axis=(-2, -1))
 
 
 def _erf(x):
-    # Maximum absolute error 1.5e-7 for the A&S 7.1.26 approximation.
-    t = 1 / (1 + .3275911 * np.abs(x))
-    p = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
-          - .284496736) * t + .254829592) * t
+    t = 1 / (1 + 0.3275911 * np.abs(x))
+    p = (
+        ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592
+    ) * t
     return np.sign(x) * (1 - p * np.exp(-x * x))
 
 
@@ -207,8 +214,10 @@ def evaluate(op, args, attrs):
             raise ValueError("Unsupported transposed convolution")
         sh, sw = strides
         kh, kw = w.shape[-2:]
-        result = np.zeros((x.shape[0], w.shape[1], (x.shape[2] - 1) * sh + kh,
-                           (x.shape[3] - 1) * sw + kw), dtype=np.float32)
+        result = np.zeros(
+            (x.shape[0], w.shape[1], (x.shape[2] - 1) * sh + kh, (x.shape[3] - 1) * sw + kw),
+            dtype=np.float32,
+        )
         flat = x.transpose(0, 2, 3, 1)
         for row in range(kh):
             for col in range(kw):
@@ -231,7 +240,7 @@ def evaluate(op, args, attrs):
     if op == "Relu":
         return np.maximum(x, 0)
     if op == "HardSigmoid":
-        return np.clip(x * attrs.get("alpha", .2) + attrs.get("beta", .5), 0, 1)
+        return np.clip(x * attrs.get("alpha", 0.2) + attrs.get("beta", 0.5), 0, 1)
     if op == "Sigmoid":
         return 1 / (1 + np.exp(np.clip(-x, -80, 80)))
     if op == "Erf":
@@ -242,8 +251,10 @@ def evaluate(op, args, attrs):
         return x.mean(axis=tuple(range(2, x.ndim)), keepdims=True)
     if op == "ReduceMean":
         axes = attrs.get("axes", args[1].tolist() if len(args) > 1 else None)
-        return x.mean(axis=tuple(axes) if axes is not None else None,
-                      keepdims=bool(attrs.get("keepdims", 1)))
+        return x.mean(
+            axis=tuple(axes) if axes is not None else None,
+            keepdims=bool(attrs.get("keepdims", 1)),
+        )
     if op == "Concat":
         return np.concatenate(args, axis=attrs["axis"])
     if op == "Resize":
@@ -295,8 +306,10 @@ class NumpySession:
 
     def __init__(self, path):
         self.nodes, self.weights, self.inputs, self.outputs, self.metadata = load_graph(path)
-        self.weights = {k: v.astype(np.float32) if v.dtype.kind == "f" else v
-                        for k, v in self.weights.items()}
+        self.weights = {
+            k: v.astype(np.float32) if v.dtype.kind == "f" else v
+            for k, v in self.weights.items()
+        }
         self.uses = Counter(k for n in self.nodes for k in n["inputs"] if k)
 
     def run(self, array):

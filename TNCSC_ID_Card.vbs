@@ -1,46 +1,22 @@
+' Silent Windows launcher for TNCSC ID Card Studio v2.0
 Option Explicit
-Dim shell, fso, root, candidates, candidate, found, localApp, progFiles, userProf, pyExe, command
-Set shell = CreateObject("WScript.Shell")
+
+Dim fso, shell, appDir, pyw, py, appPy, setupBat
 Set fso = CreateObject("Scripting.FileSystemObject")
-root = fso.GetParentFolderName(WScript.ScriptFullName)
-localApp = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%")
-progFiles = shell.ExpandEnvironmentStrings("%ProgramFiles%")
-userProf = shell.ExpandEnvironmentStrings("%USERPROFILE%")
+Set shell = CreateObject("WScript.Shell")
 
-candidates = Array( _
-    root & "\.venv\Scripts\pythonw.exe", _
-    userProf & "\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pythonw.exe", _
-    localApp & "\Programs\Python\Python313\pythonw.exe", _
-    localApp & "\Programs\Python\Python312\pythonw.exe", _
-    localApp & "\Programs\Python\Python311\pythonw.exe", _
-    localApp & "\Programs\Python\Python310\pythonw.exe", _
-    progFiles & "\Python313\pythonw.exe", _
-    progFiles & "\Python312\pythonw.exe", _
-    progFiles & "\Python311\pythonw.exe", _
-    progFiles & "\Python310\pythonw.exe" _
-)
+appDir = fso.GetParentFolderName(WScript.ScriptFullName)
+shell.CurrentDirectory = appDir
 
-found = ""
-For Each candidate In candidates
-    If fso.FileExists(candidate) Then
-        pyExe = Left(candidate, Len(candidate) - 5) & ".exe"
-        If fso.FileExists(pyExe) Then
-            If shell.Run(Chr(34) & pyExe & Chr(34) & " -c ""import PIL, reportlab, numpy, pypdfium2""", 0, True) = 0 Then
-                found = candidate
-                Exit For
-            End If
-        End If
-    End If
-Next
+pyw = fso.BuildPath(appDir, ".venv\Scripts\pythonw.exe")
+py = fso.BuildPath(appDir, ".venv\Scripts\python.exe")
+appPy = fso.BuildPath(appDir, "app.py")
+setupBat = fso.BuildPath(appDir, "Setup.bat")
 
-If found = "" Then
-    If MsgBox("TNCSC ID Card Studio needs first-time setup on this PC." & vbCrLf & vbCrLf & "Run Setup.bat now?", vbYesNo + vbQuestion, "TNCSC ID Card Studio") = vbYes Then
-        shell.CurrentDirectory = root
-        shell.Run Chr(34) & root & "\Setup.bat" & Chr(34), 1, False
-    End If
-    WScript.Quit 0
+If fso.FileExists(pyw) Then
+    shell.Run """" & pyw & """ """ & appPy & """", 0, False
+ElseIf fso.FileExists(py) Then
+    shell.Run """" & py & """ """ & appPy & """", 0, False
+Else
+    shell.Run """" & setupBat & """", 1, False
 End If
-
-shell.CurrentDirectory = root
-command = Chr(34) & found & Chr(34) & " " & Chr(34) & root & "\app.py" & Chr(34)
-shell.Run command, 0, False

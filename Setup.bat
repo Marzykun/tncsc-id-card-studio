@@ -1,17 +1,17 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
-title TNCSC ID Card Studio - One-Click Setup
+title TNCSC ID Card Studio v2.0 - One-Click Setup
 
-echo ==================================================
-echo   TNCSC ID Card Studio - First-Time Setup
-echo ==================================================
+echo ======================================================
+echo   TNCSC ID Card Studio v2.0 - First-Time Setup
+echo ======================================================
 echo.
 
 set "PY_CMD="
 set "PY_ARGS="
 
-echo [1/4] Checking for Python 3.10+...
+echo [1/5] Checking for Python 3.10+...
 where py >nul 2>&1
 if %errorlevel%==0 (
     py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
@@ -40,7 +40,6 @@ for %%D in (
     "%ProgramFiles%\Python312\python.exe"
     "%ProgramFiles%\Python311\python.exe"
     "%ProgramFiles%\Python310\python.exe"
-    "%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
 ) do (
     if exist %%D (
         %%D -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
@@ -51,18 +50,14 @@ for %%D in (
     )
 )
 
-echo Python 3.10+ was not found. Attempting automatic install via winget...
+echo Python 3.10+ was not found. Attempting install via winget...
 where winget >nul 2>&1
 if not %errorlevel%==0 (
-    echo.
-    echo ERROR: Python 3.10+ is required and winget is unavailable on this PC.
-    echo Please install Python 3.12 from https://www.python.org/downloads/
-    echo ^(check "Add python.exe to PATH"^), then run Setup.bat again.
+    echo ERROR: Install Python 3.12 from https://www.python.org/downloads/ and re-run Setup.bat.
     pause
     exit /b 1
 )
-
-winget install -e --id Python.Python.3.12 --scope user --accept-source-agreements --accept-package-agreements
+winget install -e --id Python.Python.312 --scope user --accept-source-agreements --accept-package-agreements
 for %%D in (
     "%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
     "%ProgramFiles%\Python312\python.exe"
@@ -72,10 +67,7 @@ for %%D in (
         goto :found_python
     )
 )
-
-echo.
-echo Python installation finished, or needs a new terminal.
-echo If Python was just installed, please close this window and run Setup.bat again.
+echo Restart this window and run Setup.bat again after Python finishes installing.
 pause
 exit /b 1
 
@@ -83,7 +75,7 @@ exit /b 1
 echo Found Python: %PY_CMD% %PY_ARGS%
 echo.
 
-echo [2/4] Setting up local virtual environment (.venv)...
+echo [2/5] Creating virtual environment (.venv)...
 if not exist "%~dp0.venv\Scripts\python.exe" (
     "%PY_CMD%" %PY_ARGS% -m venv "%~dp0.venv"
     if not %errorlevel%==0 (
@@ -92,25 +84,31 @@ if not exist "%~dp0.venv\Scripts\python.exe" (
         exit /b 1
     )
 )
-
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"
 echo.
 
-echo [3/4] Installing required packages (Pillow, ReportLab, NumPy, PyPDFium2)...
+echo [3/5] Installing packages (Pillow, NumPy, PyPDFium2, pywebview)...
 "%VENV_PY%" -m pip install --upgrade pip --quiet
 "%VENV_PY%" -m pip install -r "%~dp0requirements.txt"
 if not %errorlevel%==0 (
-    echo.
-    echo ERROR: Package installation failed. Check your internet connection and retry Setup.bat.
+    echo ERROR: Dependency installation failed. Check internet connectivity and retry.
     pause
     exit /b 1
 )
 echo.
 
-echo [4/4] Verifying setup and creating Desktop shortcut...
-"%VENV_PY%" -c "import PIL, reportlab, numpy, pypdfium2, tkinter; print('All dependencies verified!')"
+echo [4/5] Verifying built-in Windows Arial font...
+if exist "%WINDIR%\Fonts\arial.ttf" (
+    echo Built-in Windows Arial font ready (no third-party font download needed).
+) else (
+    echo NOTE: Windows Arial not found; Segoe UI, Calibri, or assets\fonts\LiberationSans will be used.
+)
+echo.
+
+echo [5/5] Verifying runtime and creating Desktop shortcut...
+"%VENV_PY%" -c "import PIL, numpy, pypdfium2, webview; print('All v2.0 dependencies verified!')"
 if not %errorlevel%==0 (
-    echo ERROR: Dependency verification failed.
+    echo ERROR: Dependency check failed.
     pause
     exit /b 1
 )
@@ -119,9 +117,9 @@ set "APP_DIR=%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$dir = $env:APP_DIR.TrimEnd('\'); $ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $lnk = $ws.CreateShortcut((Join-Path $desk 'TNCSC ID Card Studio.lnk')); $lnk.TargetPath = (Join-Path $dir 'TNCSC_ID_Card.vbs'); $lnk.WorkingDirectory = $dir; $ico = Join-Path $dir 'assets\icon.ico'; if (Test-Path $ico) { $lnk.IconLocation = $ico }; $lnk.Save()" >nul 2>&1
 
 echo.
-echo ==================================================
-echo   Setup complete! Launching TNCSC ID Card Studio...
-echo ==================================================
+echo ======================================================
+echo   Setup complete! Launching TNCSC ID Card Studio v2.0
+echo ======================================================
 timeout /t 2 >nul
 wscript.exe //B //Nologo "%~dp0TNCSC_ID_Card.vbs"
 endlocal

@@ -1,14 +1,16 @@
-# Bundled model provenance
+# Offline PP-OCRv6 ONNX Model Drop-In Slot
 
-Copied without modification from the local light-ocr checkout:
-`models/derived/webgpu-fp16-20260719.1/{det,rec}/inference.onnx`.
+Place your existing pre-trained ONNX binaries from v1.0 at these exact paths (they are intentionally NOT bundled here):
 
-SHA-256:
+```text
+models/
+├── det/
+│   └── inference.onnx   # SHA-256: 2f0463ba51af55a9f49cae1f18cf905c578d4752236c30456325c817d8e47a1b
+├── rec/
+│   ├── inference.onnx   # SHA-256: f6ee9c86013fdd02cf9dfdf311813e1f2fe56e83d2b5f12994617dfa05d3b9cb
+│   └── alphabet.json    # Character dictionary
+└── provenance.json
+```
 
-- det: `2f0463ba51af55a9f49cae1f18cf905c578d4752236c30456325c817d8e47a1b`
-- rec: `f6ee9c86013fdd02cf9dfdf311813e1f2fe56e83d2b5f12994617dfa05d3b9cb`
-
-See copied `provenance.json`, `LIGHT_OCR_LICENSE.txt` and `LIGHT_OCR_NOTICE.txt`.
-The upstream character dictionary was absent. `rec/alphabet.json` records the
-verified subset; unsupported predictions are explicitly marked, never guessed.
-No model or dictionary is downloaded at application runtime.
+`core/local_ocr.py` verifies both SHA-256 checksums before loading via `core/onnx_numpy.py`.
+If either file is missing, the desktop app raises a clear, actionable message telling you which file to copy in.

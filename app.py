@@ -1,120 +1,85 @@
-"""Loopback desktop server for the TNCSC operator application."""
+"""TNCSC ID Card Studio v2.0 — Native pywebview loopback server & entrypoint."""
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import threading
 import time
+import traceback
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, quote
+from urllib.parse import quote, urlparse
+
+_APP_ROOT = Path(__file__).resolve().parent
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
+try:
+    os.chdir(_APP_ROOT)
+except OSError:
+    pass
 
 from PIL import Image
 
-from core.card_generator import (BRANCHES, COLORS, pdf_bytes, png_bytes,
-                                 render_back, render_front, resolve_color)
-from core.cropper import (DEFAULT_PHOTO, DEFAULT_SIGNATURE, detect_photo_crop,
-                          detect_signature_crop, load_scan, normalize_scan,
-                          save_photo, save_signature, save_uploaded_media)
-from core.extractor import extract_local
-from core.hybrid_ocr import extract_hybrid
-from core.lifecycle import (APP_NAME, PORT, NativeBrowser, StartupMutex,
-                            monitor_browser, prepare_port, process_identity)
-from schema import coerce_record, empty_record, normalize_record, validate_record
+from core.biodata_form import build_biodata_pdf
+from core.card_generator import build_svg, jpeg_bytes, render_back, render_front, render_sheet
+from core.card_spec import BRANCHES, COLORS, get_card_spec_payload, resolve_color
+from core.cropper import (
+    detect_photo_crop,
+    detect_signature_crop,
+    load_scan_pages,
+    normalize_scan,
+    save_photo,
+    save_signature,
+    save_uploaded_media,
+)
+from core.lifecycle import DesktopBridge, launch_native_window, pick_free_port
+from core.paths import APP_DIR, ASSETS_DIR, CARD_ASSETS_DIR, UI_DIR, AppPaths
+from core.queue_manager import QueueManager
+from core.version import APP_NAME, APP_VERSION
+from core.worker import BackgroundOCRWorker
+from schema import coerce_record, empty_record, validate_record
+import updater
 
-ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT / "output"
-TOKEN = secrets.token_urlsafe(32)
-lock = threading.RLock()
-client = {"seen": False, "last": 0.0}
-def _default_regions() -> dict:
-    return json.loads((ROOT / "config" / "regions.json").read_text("utf-8"))
-
-
-state = {"record": empty_record(), "scan": None, "photo_crop": list(DEFAULT_PHOTO),
-         "signature_crop": list(DEFAULT_SIGNATURE), "extraction": {}, "card_color": "blue",
-         "branch": "north", "regions": _default_regions(), "generation": 0,
-         "output_dir": ""}
-ai_keys = {"nvidia": "", "gemini": ""}
+SESSION_TOKEN = secrets.token_urlsafe(32)
 
 
-def _ai_status() -> dict[str, bool]:
-    return {
-        "nvidia": bool(ai_keys["nvidia"] or os.environ.get("NVIDIA_API_KEY", "").strip()),
-        "gemini": bool(ai_keys["gemini"] or os.environ.get("GEMINI_API_KEY", "").strip()),
-    }
+def _export_stem(name: str, ecpf: str = "") -> str:
+    def _clean(val: str) -> str:
+        c = re.sub(r"[^A-Za-z0-9._-]+", "_", str(val or "").strip())
+        c = re.sub(r"\.{2,}", ".", c)
+        return re.sub(r"_+", "_", c).strip("._-")
+    n = _clean(name)
+    e = _clean(ecpf)
+    if n and e:
+        return f"{n}_{e}"
+    return n or e or "TNCSC_ID_Card"
 
 
-def _replace_file(src: Path, dst: Path) -> None:
-    for attempt in range(4):
+def _default_export_dir(paths: AppPaths) -> Path:
+    """Prefer the user's Downloads folder when available & writable, else DATA_DIR/exports."""
+    downloads = Path.home() / "Downloads"
+    if downloads.is_dir():
         try:
-            src.replace(dst)
-            return
-        except PermissionError:
-            if attempt == 3:
-                raise
-            time.sleep(0.02 * (attempt + 1))
-
-
-def _save_state() -> None:
-    OUTPUT.mkdir(exist_ok=True)
-    values = {"current.json": state["record"], "session.json": {
-        "photo_crop": state["photo_crop"], "signature_crop": state["signature_crop"],
-        "extraction": state["extraction"], "card_color": state["card_color"],
-        "branch": state.get("branch", "north"),
-        "output_dir": state.get("output_dir", ""),
-        "regions": state.get("regions") or _default_regions()}}
-    for name, value in values.items():
-        temporary = OUTPUT / (name + ".tmp")
-        temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
-        _replace_file(temporary, OUTPUT / name)
-
-
-def _load_state() -> None:
-    record_path = OUTPUT / "current.json"
-    scan_path = OUTPUT / "scan.png"
-    if record_path.exists():
-        try:
-            state["record"] = coerce_record(json.loads(record_path.read_text("utf-8")))
-        except (ValueError, json.JSONDecodeError):
+            probe = downloads / ".tncsc_write_test"
+            probe.write_bytes(b"")
+            probe.unlink(missing_ok=True)
+            return downloads
+        except OSError:
             pass
-    if scan_path.exists():
-        with Image.open(scan_path) as image:
-            state["scan"] = image.copy()
-    session_path = OUTPUT / "session.json"
-    if session_path.exists():
-        try:
-            session = json.loads(session_path.read_text("utf-8"))
-            for key in ("photo_crop", "signature_crop"):
-                state[key] = session.get(key, state[key])
-            state["extraction"] = session.get("extraction", {})
-            state["card_color"] = session.get("card_color", state["card_color"])
-            branch = session.get("branch", state.get("branch", "north"))
-            state["branch"] = branch if branch in BRANCHES else "north"
-            state["output_dir"] = session.get("output_dir", state.get("output_dir", ""))
-            state["regions"] = session.get("regions", state.get("regions") or _default_regions())
-        except (ValueError, KeyError):
-            pass
+    return paths.exports_dir
 
 
-def _export_stem(name: str) -> str:
-    """Safe filename stem derived from the employee name."""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "").strip())
-    cleaned = re.sub(r"\.{2,}", ".", cleaned)
-    cleaned = re.sub(r"\._+|_+\.", "_", cleaned)
-    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
-    return cleaned or "TNCSC_ID_Card"
-
-
-def _resolve_output_dir() -> Path:
-    """Where exported PDFs/PNGs are written: the operator's chosen folder
-    when one is set and usable, otherwise the app's own output folder."""
-    custom = str(state.get("output_dir") or "").strip()
+def _resolve_export_dir(paths: AppPaths, settings: dict) -> Path:
+    custom = str(settings.get("output_dir") or "").strip()
     if custom:
         try:
             candidate = Path(custom).expanduser()
@@ -125,439 +90,497 @@ def _resolve_output_dir() -> Path:
             return candidate
         except OSError:
             pass
-    return OUTPUT
+    return _default_export_dir(paths)
 
 
-def _browse_for_folder(initial: str = "") -> str:
-    """Open a native Windows folder picker and return the chosen path, or
-    '' if the operator cancelled."""
-    import tkinter as tk
-    from tkinter import filedialog
-
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    try:
-        selected = filedialog.askdirectory(
-            initialdir=initial or str(OUTPUT),
-            title="Choose a folder for exported ID cards",
-            mustexist=True,
-        )
-    finally:
-        root.destroy()
-    return selected or ""
-
-
-def _state_payload() -> dict:
-    return {"record": state["record"], "photo_crop": state["photo_crop"],
-            "signature_crop": state["signature_crop"], "extraction": state["extraction"],
-            "card_color": state["card_color"], "branch": state.get("branch", "north"),
-            "has_scan": state["scan"] is not None,
-            "ai": _ai_status(),
-            "output_dir": state.get("output_dir", ""),
-            "output_dir_effective": str(_resolve_output_dir()),
-            "regions": state.get("regions") or _default_regions(),
-            "issues": validate_record(state["record"])}
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "TNCSCDesktop/1.0"
-
-    def log_message(self, format: str, *args) -> None:
-        pass
-
-    def _response(self, status: int, body: bytes, content_type: str,
-                  download: str | None = None, saved_to: str | None = None) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        if download:
-            self.send_header("Content-Disposition", f'attachment; filename="{download}"')
-        if saved_to:
-            # Header values must be Latin-1; percent-encode so any Unicode
-            # folder name survives the round trip. The UI decodes it back.
-            self.send_header("X-Saved-To", quote(saved_to, safe=""))
-            self.send_header("Access-Control-Expose-Headers", "X-Saved-To")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _json(self, status: int, value: dict) -> None:
-        self._response(status, json.dumps(value, ensure_ascii=False).encode(), "application/json")
-
-    def _allowed(self, mutation: bool = False) -> bool:
-        host = self.headers.get("Host", "")
-        if host not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
-            return False
-        if mutation:
-            origin = self.headers.get("Origin", "")
-            if origin and origin not in {f"http://127.0.0.1:{self.server.server_port}",
-                                         f"http://localhost:{self.server.server_port}"}:
-                return False
-            return secrets.compare_digest(self.headers.get("X-App-Token", ""), TOKEN)
-        return True
-
-    def _body(self) -> bytes:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length > 25 * 1024 * 1024 or length < 0:
-            raise ValueError("Request is too large")
-        return self.rfile.read(length)
-
-    def do_GET(self) -> None:
-        if not self._allowed():
-            self._json(403, {"error": "Forbidden"})
-            return
-        path = urlparse(self.path).path
-        if path == "/":
-            client["seen"], client["last"] = True, time.monotonic()
-            html = (ROOT / "ui" / "index.html").read_text("utf-8").replace("__APP_TOKEN__", TOKEN)
-            self._response(200, html.encode(), "text/html; charset=utf-8")
-        elif path == "/health":
-            self._json(200, {"status": "ok", "app": APP_NAME})
-        elif path == "/assets/logo.png":
-            logo = ROOT / "assets" / "logo.png"
-            if not logo.exists():
-                logo = ROOT / "assets" / "tncsc_logo.png"
-            self._response(200, logo.read_bytes(), "image/png")
-        elif path == "/assets/tncsc_logo.png":
-            self._response(200, (ROOT / "assets" / "tncsc_logo.png").read_bytes(), "image/png")
-        elif path.startswith("/assets/card/"):
-            name = Path(path).name
-            target = (ROOT / "assets" / "card" / name).resolve()
-            if path != f"/assets/card/{name}" or target.parent != (ROOT / "assets" / "card").resolve() or not target.is_file():
-                self._json(404, {"error": "Asset not found"})
-                return
-            mime = "image/jpeg" if target.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-            self._response(200, target.read_bytes(), mime)
-        elif path in {"/ui/app.js", "/ui/style.css"}:
-            suffix = Path(path).name
-            self._response(200, (ROOT / "ui" / suffix).read_bytes(),
-                           "text/javascript; charset=utf-8" if suffix.endswith(".js") else "text/css; charset=utf-8")
-        elif path == "/api/state":
-            with lock:
-                self._json(200, _state_payload())
-        elif path in {"/api/media/scan", "/api/media/photo", "/api/media/signature"}:
-            filename = {"/api/media/scan": "scan.png", "/api/media/photo": "photo.png",
-                        "/api/media/signature": "signature.png"}[path]
-            target = OUTPUT / filename
-            if target.exists():
-                self._response(200, target.read_bytes(), "image/png")
-            else:
-                self._json(404, {"error": "Image unavailable"})
-        else:
-            self._json(404, {"error": "Not found"})
-
-    def do_POST(self) -> None:
-        if not self._allowed(mutation=True):
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            if 0 < length <= 4096:
-                self.rfile.read(length)
-            self._json(403, {"error": "Forbidden"})
-            return
+def _write_export_file(paths: AppPaths, save_dir: Path, fname: str, payload: bytes) -> Path:
+    target = (save_dir / fname).resolve()
+    target.write_bytes(payload)
+    backup = (paths.exports_dir / fname).resolve()
+    if backup != target:
         try:
-            body = self._body()
+            backup.write_bytes(payload)
+        except OSError:
+            pass
+    return target
+
+
+def _open_local_path(target_str: str, reveal: bool = False) -> None:
+    target = Path(target_str).expanduser().resolve()
+    if not target.exists():
+        raise ValueError("File or folder no longer exists")
+    if os.name == "nt":
+        if reveal and target.is_file():
+            subprocess.Popen(["explorer", "/select,", str(target)])
+        else:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        cmd = ["open", "-R", str(target)] if (reveal and target.is_file()) else ["open", str(target)]
+        subprocess.Popen(cmd)
+    else:
+        open_target = target.parent if (reveal and target.is_file()) else target
+        subprocess.Popen(["xdg-open", str(open_target)])
+
+
+def make_handler(paths: AppPaths, queue: QueueManager, worker: BackgroundOCRWorker, bridge: DesktopBridge):
+    class StudioHandler(BaseHTTPRequestHandler):
+        server_version = f"TNCSCStudio/{APP_VERSION}"
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+        def _send(self, status: int, body: bytes, content_type: str,
+                  download: str | None = None, saved_to: str | None = None,
+                  saved_file: str | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            if download:
+                self.send_header("Content-Disposition", f'attachment; filename="{download}"')
+                self.send_header("X-Filename", quote(download, safe=""))
+            if saved_to:
+                self.send_header("X-Saved-To", quote(saved_to, safe=""))
+            if saved_file:
+                self.send_header("X-Saved-File", quote(saved_file, safe=""))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, status: int, payload: dict) -> None:
+            self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
+
+        def _allowed(self, mutation: bool = False) -> bool:
+            port = self.server.server_port
+            host = self.headers.get("Host", "")
+            if host not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+                return False
+            if mutation:
+                origin = self.headers.get("Origin", "")
+                if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+                    return False
+                token = self.headers.get("X-Session-Token", "")
+                return secrets.compare_digest(token, SESSION_TOKEN)
+            return True
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 60 * 1024 * 1024:
+                raise ValueError("Payload size out of allowed bounds")
+            return self.rfile.read(length)
+
+        def _do_get(self) -> None:
+            if not self._allowed(mutation=False):
+                self._json(403, {"error": "Forbidden"})
+                return
             path = urlparse(self.path).path
-            if path == "/api/heartbeat":
-                client["seen"], client["last"] = True, time.monotonic()
-                self._json(200, {"status": "ok"})
-            elif path == "/api/instance":
-                browser = getattr(self.server, "browser", None)
-                self._json(200, {"app": APP_NAME, "pid": os.getpid(),
-                                "window_open": bool(browser and browser.windows()),
-                                "windows": browser.windows() if browser else [],
-                                "browser_pid": browser.pid if browser else None,
-                                "browser_pids": browser.pids() if browser else []})
-            elif path == "/api/activate":
-                browser = getattr(self.server, "browser", None)
-                if browser:
-                    browser.activate()
-                self._json(200, {"status": "ok"})
-            elif path == "/api/shutdown":
-                self._json(200, {"status": "stopping"})
-                callback = getattr(self.server, "exit_callback", None)
-                if callback:
-                    threading.Timer(.05, callback).start()
-            elif path == "/api/import":
-                filename = self.headers.get("X-Filename", "scan.jpg")
-                image = normalize_scan(load_scan(body, filename))
-                with lock:
-                    OUTPUT.mkdir(exist_ok=True)
-                    image.save(OUTPUT / "scan.png", format="PNG")
-                    state["scan"] = image
-                    state["record"] = empty_record()
-                    state["photo_crop"] = list(detect_photo_crop(image))
-                    state["signature_crop"] = list(detect_signature_crop(image))
-                    state["extraction"] = {}
-                    state["card_color"] = "blue"
-                    state["branch"] = "north"
-                    state["regions"] = _default_regions()
-                    state["generation"] += 1  # invalidates any extraction already in flight
-                    self._regenerate_crops(allow_empty_signature=True)
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/crops":
-                data = json.loads(body)
-                with lock:
-                    if state["scan"] is None:
-                        raise ValueError("Import a form first")
-                    previous = {key: state[key] for key in ("photo_crop", "signature_crop")}
-                    candidates = {}
-                    for key in previous:
-                        box = data[key]
-                        if not isinstance(box, list) or len(box) != 4:
-                            raise ValueError("Invalid crop coordinates")
-                        candidates[key] = [float(value) for value in box]
-                    state.update(candidates)
-                    try:
-                        self._regenerate_crops()
-                    except Exception:
-                        state.update(previous)
-                        raise
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/media/replace":
-                kind = self.headers.get("X-Kind", "").strip().lower()
-                if kind not in {"photo", "signature"}:
-                    raise ValueError("Specify X-Kind as photo or signature")
-                with lock:
-                    OUTPUT.mkdir(exist_ok=True)
-                    tmp = OUTPUT / f"{kind}.tmp.png"
-                    dst = OUTPUT / f"{kind}.png"
-                    save_uploaded_media(body, kind, tmp)
-                    _replace_file(tmp, dst)
-                    state["record"][f"{kind}_path"] = str(dst.resolve())
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/ai-config":
-                data = json.loads(body)
-                with lock:
-                    if "nvidia_key" in data:
-                        ai_keys["nvidia"] = str(data["nvidia_key"] or "").strip()
-                    if "gemini_key" in data:
-                        ai_keys["gemini"] = str(data["gemini_key"] or "").strip()
-                    self._json(200, {"ai": _ai_status()})
-            elif path == "/api/extract":
-                mode = json.loads(body).get("mode", "local")
-                if mode not in {"local", "hybrid"}:
-                    raise ValueError("Choose local or hybrid extraction")
-                with lock:
-                    if state["scan"] is None:
-                        raise ValueError("Import a form first")
-                    scan, generation = state["scan"].copy(), state["generation"]
-                    initial_sig = list(state["signature_crop"])
-                    nv_key, gm_key = ai_keys["nvidia"], ai_keys["gemini"]
-                # The OCR / API call runs with the lock released so UI polling stays responsive.
-                if mode == "hybrid":
-                    record, metadata = extract_hybrid(scan, nvidia_key=nv_key, gemini_key=gm_key)
-                else:
-                    record, metadata = extract_local(scan)
-                with lock:
-                    if state["generation"] != generation:
-                        raise ValueError("A new form was imported during extraction; extract again")
-                    if "regions" in metadata:
-                        state["regions"] = metadata["regions"]
-                        refined_sig = metadata["regions"].get("signature_path")
-                        if refined_sig and state["signature_crop"] == initial_sig:
-                            state["signature_crop"] = list(refined_sig)
-                            self._regenerate_crops(allow_empty_signature=True)
-                    record["photo_path"] = state["record"]["photo_path"]
-                    record["signature_path"] = state["record"]["signature_path"]
-                    state["record"] = record
-                    state["card_color"] = resolve_color(record["designation"], state["card_color"])
-                    if metadata.get("branch") in BRANCHES:
-                        state["branch"] = metadata["branch"]
-                    state["extraction"] = metadata
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/save":
-                data = json.loads(body)
-                with lock:
-                    incoming = normalize_record(data)
-                    # Asset paths are generated internally, never accepted from the UI.
-                    for key in ("photo_path", "signature_path"):
-                        incoming[key] = state["record"][key]
-                    state["record"] = incoming
-                    state["card_color"] = resolve_color(incoming["designation"], state["card_color"])
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/color":
-                data = json.loads(body)
-                requested = data.get("card_color")
-                if requested not in COLORS:
-                    raise ValueError("Choose green, blue or red")
-                with lock:
-                    designation = str(data.get("designation", state["record"]["designation"]))
-                    state["card_color"] = resolve_color(designation, requested)
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/branch":
-                requested = json.loads(body).get("branch")
-                if requested not in BRANCHES:
-                    raise ValueError("Choose north or south")
-                with lock:
-                    state["branch"] = requested
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/output-dir":
-                requested = str(json.loads(body).get("path", "")).strip()
-                with lock:
-                    if requested:
-                        candidate = Path(requested).expanduser()
-                        try:
-                            candidate.mkdir(parents=True, exist_ok=True)
-                            probe = candidate / ".tncsc_write_test"
-                            probe.write_bytes(b"")
-                            probe.unlink(missing_ok=True)
-                        except OSError as exc:
-                            raise ValueError(f"Can't save to that folder: {exc.strerror or exc}")
-                        state["output_dir"] = str(candidate.resolve())
-                    else:
-                        state["output_dir"] = ""
-                    _save_state()
-                    self._json(200, _state_payload())
-            elif path == "/api/choose-folder":
-                with lock:
-                    current_dir = state.get("output_dir", "") or str(OUTPUT)
-                try:
-                    chosen = _browse_for_folder(current_dir)
-                except Exception as exc:
-                    raise ValueError(f"Couldn't open the folder browser: {exc}")
-                self._json(200, {"path": chosen})
-            elif path == "/api/preview":
-                data = json.loads(body)
-                with lock:
-                    incoming = coerce_record(data.get("record", data))
-                    for key in ("photo_path", "signature_path"):
-                        incoming[key] = state["record"][key]
-                    requested_color = data.get("card_color", state["card_color"]) if "record" in data else state["card_color"]
-                    if requested_color not in COLORS:
-                        raise ValueError("Choose green, blue or red")
-                    card_color = resolve_color(incoming["designation"], requested_color)
-                    branch = data.get("branch", state.get("branch", "north"))
-                    if branch not in BRANCHES:
-                        raise ValueError("Choose north or south")
-                    front = png_bytes(render_front(incoming, OUTPUT, card_color, branch=branch))
-                    back = png_bytes(render_back(incoming, OUTPUT, card_color))
-                self._json(200, {"front": "data:image/png;base64," + __import__("base64").b64encode(front).decode(),
-                                 "back": "data:image/png;base64," + __import__("base64").b64encode(back).decode(),
-                                 "card_color": card_color, "branch": branch})
-            elif path == "/api/export":
-                data = json.loads(body)
-                kind = data.get("kind")
-                with lock:
-                    issues = validate_record(state["record"])
-                    if issues:
-                        self._json(422, {"error": "Correct the highlighted fields before export", "issues": issues})
-                        return
-                    color = state["card_color"] = resolve_color(state["record"]["designation"], state["card_color"])
-                    branch = state.get("branch", "north")
-                    front = render_front(state["record"], OUTPUT, color, branch=branch)
-                    back = render_back(state["record"], OUTPUT, color)
-                    stem = _export_stem(state["record"].get("name", ""))
-                    if kind == "pdf":
-                        payload, mimetype, filename = pdf_bytes(front, back), "application/pdf", f"{stem}.pdf"
-                    elif kind == "front_png":
-                        payload, mimetype, filename = png_bytes(front), "image/png", f"{stem}-front.png"
-                    elif kind == "back_png":
-                        payload, mimetype, filename = png_bytes(back), "image/png", f"{stem}-back.png"
-                    else:
-                        raise ValueError("Unknown export type")
-                    (OUTPUT / filename).write_bytes(payload)  # session copy, always kept
-                    save_dir = _resolve_output_dir()
-                    if save_dir != OUTPUT:
-                        try:
-                            (save_dir / filename).write_bytes(payload)
-                        except OSError:
-                            save_dir = OUTPUT
-                self._response(200, payload, mimetype, filename, saved_to=str(save_dir))
+
+            if path == "/":
+                html = (UI_DIR / "index.html").read_text("utf-8")
+                html = html.replace("__SESSION_TOKEN__", SESSION_TOKEN).replace("__APP_VERSION__", APP_VERSION)
+                self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/health":
+                self._json(200, {"status": "ok", "app": APP_NAME, "version": APP_VERSION})
+            elif path == "/api/card-spec":
+                self._json(200, get_card_spec_payload())
+            elif path == "/api/queue":
+                snap = queue.snapshot()
+                snap["effective_export_dir"] = str(_resolve_export_dir(paths, queue.get_settings()))
+                self._json(200, snap)
+            elif path == "/api/version":
+                self._json(200, {"app": APP_NAME, "version": APP_VERSION})
+            elif path == "/api/update/check":
+                self._json(200, updater.check_for_updates())
+            elif path == "/api/biodata-form":
+                pdf_data = build_biodata_pdf()
+                self._send(200, pdf_data, "application/pdf", download="TNCSC_Employee_Bio_Data_Form.pdf")
+            elif path in {"/ui/style.css", "/ui/app.js"}:
+                name = Path(path).name
+                target = (UI_DIR / name).resolve()
+                if target.parent != UI_DIR.resolve() or not target.is_file():
+                    self._json(404, {"error": "Not found"})
+                    return
+                mime = "text/css; charset=utf-8" if name.endswith(".css") else "text/javascript; charset=utf-8"
+                self._send(200, target.read_bytes(), mime)
+            elif path in {"/assets/logo.png", "/assets/tncsc_logo.png"}:
+                logo = ASSETS_DIR / "logo.png"
+                if not logo.is_file():
+                    logo = ASSETS_DIR / "tncsc_logo.png"
+                if not logo.is_file():
+                    self._json(404, {"error": "Logo not found"})
+                    return
+                self._send(200, logo.read_bytes(), "image/png")
+            elif path.startswith("/assets/card/"):
+                name = Path(path).name
+                target = (CARD_ASSETS_DIR / name).resolve()
+                if path != f"/assets/card/{name}" or target.parent != CARD_ASSETS_DIR.resolve() or not target.is_file():
+                    self._json(404, {"error": "Asset not found"})
+                    return
+                mime = "image/jpeg" if target.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+                self._send(200, target.read_bytes(), mime)
+            elif path.startswith("/api/media/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) != 4:
+                    self._json(404, {"error": "Invalid media path"})
+                    return
+                item_id, kind = parts[2], parts[3]
+                if kind not in {"scan", "photo", "signature"}:
+                    self._json(404, {"error": "Unknown media kind"})
+                    return
+                target = paths.item_dir(item_id) / f"{kind}.png"
+                if not target.is_file():
+                    self._json(404, {"error": "Image unavailable"})
+                    return
+                self._send(200, target.read_bytes(), "image/png")
             else:
                 self._json(404, {"error": "Not found"})
-        except (ValueError, KeyError, json.JSONDecodeError) as exc:
-            self._json(400, {"error": str(exc)})
-        except Exception as exc:
-            self._json(500, {"error": f"Operation failed: {exc}"})
 
-    def _regenerate_crops(self, allow_empty_signature: bool = False) -> None:
-        save_photo(state["scan"], tuple(state["photo_crop"]), OUTPUT / "photo.tmp.png")
-        _replace_file(OUTPUT / "photo.tmp.png", OUTPUT / "photo.png")
-        state["record"]["photo_path"] = str((OUTPUT / "photo.png").resolve())
-        try:
-            save_signature(state["scan"], tuple(state["signature_crop"]), OUTPUT / "signature.tmp.png")
-            _replace_file(OUTPUT / "signature.tmp.png", OUTPUT / "signature.png")
-            state["record"]["signature_path"] = str((OUTPUT / "signature.png").resolve())
-        except ValueError:
-            if not allow_empty_signature:
-                raise
-            (OUTPUT / "signature.tmp.png").unlink(missing_ok=True)
-            (OUTPUT / "signature.png").unlink(missing_ok=True)
-            state["record"]["signature_path"] = ""
+        def do_GET(self) -> None:
+            try:
+                self._do_get()
+            except Exception as exc:
+                self._json(500, {"error": f"Server error: {exc}"})
 
+        def do_POST(self) -> None:
+            if not self._allowed(mutation=True):
+                self._json(403, {"error": "Forbidden"})
+                return
+            try:
+                body = self._read_body()
+                path = urlparse(self.path).path
 
-def _edge_path() -> Path | None:
-    for candidate in (Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"),
-                      Path("C:/Program Files/Microsoft/Edge/Application/msedge.exe")):
-        if candidate.is_file():
-            return candidate
-    return None
+                if path == "/api/import-batch":
+                    filename = self.headers.get("X-Filename", "scan.jpg")
+                    branch = self.headers.get("X-Branch", queue.get_settings().get("last_branch", "north"))
+                    pages = load_scan_pages(body, filename)
+                    created_ids: list[str] = []
+                    for page_idx, raw_page in enumerate(pages, start=1):
+                        image = normalize_scan(raw_page)
+                        display_name = f"{filename} (p{page_idx})" if len(pages) > 1 else filename
+                        photo_box = list(detect_photo_crop(image))
+                        sig_box = list(detect_signature_crop(image))
+                        item = queue.add_item(
+                            filename=display_name,
+                            branch=branch if branch in BRANCHES else "north",
+                            photo_crop=photo_box,
+                            signature_crop=sig_box,
+                        )
+                        item_dir = paths.item_dir(item.id)
+                        image.save(item_dir / "scan.png", format="PNG")
+                        save_photo(image, tuple(photo_box), item_dir / "photo.png")
+                        photo_file = str((item_dir / "photo.png").resolve())
+                        try:
+                            save_signature(image, tuple(sig_box), item_dir / "signature.png")
+                            sig_file = str((item_dir / "signature.png").resolve())
+                        except ValueError:
+                            sig_file = ""
+                        queue.set_media_paths(item.id, photo_path=photo_file, signature_path=sig_file)
+                        created_ids.append(item.id)
+                    worker.notify()
+                    self._json(200, {"imported_ids": created_ids, "queue": queue.snapshot()})
+
+                elif path == "/api/queue/select":
+                    data = json.loads(body)
+                    queue.set_active(str(data["id"]))
+                    self._json(200, queue.snapshot())
+
+                elif path == "/api/queue/delete":
+                    data = json.loads(body)
+                    queue.remove_item(str(data["id"]))
+                    self._json(200, queue.snapshot())
+
+                elif path == "/api/cache/clear":
+                    cleared_items = queue.clear_all()
+                    cleared_files = 0
+                    for folder in (paths.queue_dir, paths.exports_dir):
+                        if not folder.is_dir():
+                            continue
+                        for entry in list(folder.iterdir()):
+                            try:
+                                if entry.is_dir():
+                                    shutil.rmtree(entry)
+                                else:
+                                    entry.unlink(missing_ok=True)
+                                cleared_files += 1
+                            except OSError:
+                                pass
+                    snap = queue.snapshot()
+                    snap["effective_export_dir"] = str(_resolve_export_dir(paths, queue.get_settings()))
+                    self._json(200, {
+                        "cleared_items": cleared_items,
+                        "cleared_files": cleared_files,
+                        "queue": snap,
+                    })
+
+                elif path == "/api/queue/save":
+                    data = json.loads(body)
+                    item = queue.update_record(
+                        item_id=str(data["id"]),
+                        record_data=data["record"],
+                        mark_reviewed=bool(data.get("mark_reviewed", False)),
+                        branch=data.get("branch"),
+                        card_color=data.get("card_color"),
+                        rotation=data.get("rotation"),
+                    )
+                    self._json(200, {"item": item.to_dict(), "queue": queue.snapshot()})
+
+                elif path == "/api/crops":
+                    data = json.loads(body)
+                    item_id = str(data["id"])
+                    item_dir = paths.item_dir(item_id)
+                    scan_path = item_dir / "scan.png"
+                    if not scan_path.is_file():
+                        raise ValueError("Source scan missing")
+                    with Image.open(scan_path) as source:
+                        scan = source.convert("RGB").copy()
+                    photo_crop = [float(v) for v in data["photo_crop"]]
+                    sig_crop = [float(v) for v in data["signature_crop"]]
+                    save_photo(scan, tuple(photo_crop), item_dir / "photo.png")
+                    queue.set_media_paths(item_id, photo_path=str((item_dir / "photo.png").resolve()))
+                    try:
+                        save_signature(scan, tuple(sig_crop), item_dir / "signature.png")
+                        queue.set_media_paths(item_id, signature_path=str((item_dir / "signature.png").resolve()))
+                    except ValueError:
+                        pass
+                    item = queue.update_crops(item_id, photo_crop, sig_crop)
+                    self._json(200, {"item": item.to_dict(), "queue": queue.snapshot()})
+
+                elif path == "/api/media/replace":
+                    item_id = self.headers.get("X-Item-Id", "")
+                    kind = self.headers.get("X-Kind", "").lower()
+                    if kind not in {"photo", "signature"}:
+                        raise ValueError("X-Kind must be photo or signature")
+                    item_dir = paths.item_dir(item_id)
+                    dst = item_dir / f"{kind}.png"
+                    save_uploaded_media(body, kind, dst)
+                    if queue.get_item(item_id):
+                        if kind == "photo":
+                            queue.set_media_paths(item_id, photo_path=str(dst.resolve()))
+                        else:
+                            queue.set_media_paths(item_id, signature_path=str(dst.resolve()))
+                    self._json(200, queue.snapshot())
+
+                elif path == "/api/settings":
+                    data = json.loads(body)
+                    updated = queue.save_settings(data)
+                    self._json(200, {"settings": updated, "effective_export_dir": str(_resolve_export_dir(paths, updated))})
+
+                elif path == "/api/choose-folder":
+                    current = str(_resolve_export_dir(paths, queue.get_settings()))
+                    selected = bridge.choose_folder(current)
+                    if selected:
+                        queue.save_settings({"output_dir": selected})
+                    settings = queue.get_settings()
+                    self._json(200, {
+                        "path": selected,
+                        "settings": settings,
+                        "effective_export_dir": str(_resolve_export_dir(paths, settings)),
+                    })
+
+                elif path == "/api/biodata-form":
+                    pdf_data = build_biodata_pdf()
+                    fname = "TNCSC_Employee_Bio_Data_Form.pdf"
+                    save_dir = _resolve_export_dir(paths, queue.get_settings())
+                    saved_file = _write_export_file(paths, save_dir, fname, pdf_data)
+                    self._send(200, pdf_data, "application/pdf", download=fname, saved_to=str(save_dir), saved_file=str(saved_file))
+
+                elif path == "/api/open-path":
+                    data = json.loads(body) if body else {}
+                    target = str(data.get("path") or "").strip() or str(_resolve_export_dir(paths, queue.get_settings()))
+                    _open_local_path(target, reveal=bool(data.get("reveal", False)))
+                    self._json(200, {"ok": True, "path": target})
+
+                elif path == "/api/save-as":
+                    data = json.loads(body)
+                    src = Path(str(data["source_path"])).expanduser().resolve()
+                    if not src.is_file():
+                        raise ValueError("Downloaded file not found on disk")
+                    ext = src.suffix.lower()
+                    if ext == ".svg":
+                        ft = ("SVG Vector (*.svg)", "All Files (*.*)")
+                    elif ext in {".jpg", ".jpeg"}:
+                        ft = ("JPEG Image (*.jpg;*.jpeg)", "All Files (*.*)")
+                    elif ext == ".zip":
+                        ft = ("ZIP Archive (*.zip)", "All Files (*.*)")
+                    else:
+                        ft = ("All Files (*.*)",)
+                    dest = bridge.save_file_copy(src.name, str(src.parent), file_types=ft)
+                    if dest:
+                        dest_path = Path(dest).expanduser()
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dest_path)
+                    self._json(200, {"saved": bool(dest), "path": dest})
+
+                elif path == "/api/preview":
+                    data = json.loads(body)
+                    item_id = str(data["id"])
+                    item_dir = paths.item_dir(item_id)
+                    rec = coerce_record(data["record"])
+                    color = resolve_color(rec["designation"], data.get("card_color", "blue"))
+                    branch = data.get("branch", "north")
+                    front = png_bytes(render_front(rec, item_dir, color, branch=branch, custom_assets_dir=paths.custom_assets_dir))
+                    back = png_bytes(render_back(rec, item_dir, color))
+                    self._json(200, {
+                        "front": "data:image/png;base64," + base64.b64encode(front).decode("ascii"),
+                        "back": "data:image/png;base64," + base64.b64encode(back).decode("ascii"),
+                        "card_color": color,
+                    })
+
+                elif path == "/api/export":
+                    data = json.loads(body)
+                    item_id = str(data["id"])
+                    kind = str(data.get("kind", "sheet_svg")).lower()
+                    if kind not in {"front_svg", "back_svg", "sheet_svg", "front_jpg", "back_jpg", "sheet_jpg"}:
+                        raise ValueError("Only SVG and JPEG downloads are supported")
+                    dpi = 600 if int(data.get("dpi", 600) or 600) == 600 else 300
+                    item = queue.get_item(item_id)
+                    if not item:
+                        raise ValueError("Item not found")
+                    issues = validate_record(item.record)
+                    if issues:
+                        self._json(422, {"error": "Fix highlighted fields before downloading", "issues": issues})
+                        return
+                    photo_ok = Path(item.record.get("photo_path") or "").is_file()
+                    sig_ok = Path(item.record.get("signature_path") or "").is_file()
+                    if (not photo_ok or not sig_ok) and not data.get("confirm_missing_media"):
+                        missing = [n for n, ok in (("photo", photo_ok), ("signature", sig_ok)) if not ok]
+                        self._json(409, {
+                            "error": f"Missing { ' and '.join(missing) } — confirm to download anyway",
+                            "missing": missing,
+                            "requires_confirmation": True,
+                        })
+                        return
+                    item_dir = paths.item_dir(item_id)
+                    color = resolve_color(item.record["designation"], item.card_color)
+                    stem = _export_stem(item.record["name"], item.record["ecpf_no"])
+                    if kind in {"front_svg", "back_svg", "sheet_svg"}:
+                        side = kind.split("_", 1)[0]
+                        payload = build_svg(side, item.record, item_dir, color, branch=item.branch, custom_assets_dir=paths.custom_assets_dir)
+                        mime, fname = "image/svg+xml", f"{stem}-{side}.svg"
+                    else:
+                        front = render_front(item.record, item_dir, color, branch=item.branch, custom_assets_dir=paths.custom_assets_dir, dpi=dpi)
+                        back = render_back(item.record, item_dir, color, dpi=dpi)
+                        if kind == "front_jpg":
+                            payload, mime, fname = jpeg_bytes(front, dpi=dpi), "image/jpeg", f"{stem}-front.jpg"
+                        elif kind == "back_jpg":
+                            payload, mime, fname = jpeg_bytes(back, dpi=dpi), "image/jpeg", f"{stem}-back.jpg"
+                        else:
+                            sheet = render_sheet(front, back, item.record, item.branch, dpi=dpi)
+                            payload, mime, fname = jpeg_bytes(sheet, dpi=dpi), "image/jpeg", f"{stem}-sheet.jpg"
+
+                    save_dir = _resolve_export_dir(paths, queue.get_settings())
+                    saved_file = _write_export_file(paths, save_dir, fname, payload)
+                    queue.mark_exported(item_id, [str(saved_file)])
+                    self._send(200, payload, mime, download=fname, saved_to=str(save_dir), saved_file=str(saved_file))
+
+                elif path == "/api/export-all":
+                    eligible = queue.exportable_items()
+                    if not eligible:
+                        raise ValueError("No reviewed items available to download")
+                    req_data = json.loads(body) if body else {}
+                    req_fmt = str(req_data.get("format", "svg")).lower()
+                    if req_fmt not in {"svg", "jpg", "jpeg"}:
+                        raise ValueError("Only SVG and JPEG batch downloads are supported")
+                    fmt = "svg" if req_fmt == "svg" else "jpg"
+                    dpi = 600 if int(req_data.get("dpi", 600) or 600) == 600 else 300
+                    save_dir = _resolve_export_dir(paths, queue.get_settings())
+                    buf = io.BytesIO()
+                    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        for item in eligible:
+                            item_dir = paths.item_dir(item.id)
+                            color = resolve_color(item.record["designation"], item.card_color)
+                            stem = _export_stem(item.record["name"], item.record["ecpf_no"])
+                            if fmt == "svg":
+                                img_data = build_svg("sheet", item.record, item_dir, color, branch=item.branch, custom_assets_dir=paths.custom_assets_dir)
+                            else:
+                                front = render_front(item.record, item_dir, color, branch=item.branch, custom_assets_dir=paths.custom_assets_dir, dpi=dpi)
+                                back = render_back(item.record, item_dir, color, dpi=dpi)
+                                sheet = render_sheet(front, back, item.record, item.branch, dpi=dpi)
+                                img_data = jpeg_bytes(sheet, dpi=dpi)
+                            fname = f"{stem}-sheet.{fmt}"
+                            saved_item = _write_export_file(paths, save_dir, fname, img_data)
+                            zf.writestr(fname, img_data)
+                            queue.mark_exported(item.id, [str(saved_item)])
+                    zip_name = f"TNCSC_Reviewed_Batch_{fmt.upper()}.zip"
+                    zip_bytes = buf.getvalue()
+                    saved_zip = _write_export_file(paths, save_dir, zip_name, zip_bytes)
+                    self._send(200, zip_bytes, "application/zip", download=zip_name, saved_to=str(save_dir), saved_file=str(saved_zip))
+
+                elif path == "/api/update/apply":
+                    data = json.loads(body)
+                    res = updater.apply_update(str(data["download_url"]))
+                    self._json(200, res)
+                    threading.Timer(0.6, updater.restart_app).start()
+
+                else:
+                    self._json(404, {"error": "Not found"})
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                self._json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._json(500, {"error": f"Server error: {exc}"})
+
+    return StudioHandler
 
 
 def main() -> None:
-    global OUTPUT
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--no-window", action="store_true", help="Serve for diagnostics without opening Edge")
-    parser.add_argument("--data-dir", type=Path, default=OUTPUT, help="Local session directory")
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION}")
+    parser.add_argument("--no-window", action="store_true", help="Run loopback API without native window")
+    parser.add_argument("--debug", action="store_true", help="Enable WebView2 devtools for diagnostics")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Override %%LOCALAPPDATA%% data dir")
     args = parser.parse_args()
-    OUTPUT = args.data_dir.resolve()
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    # One marker per installation, including diagnostic sessions.
-    marker = ROOT / "output" / "server.json"
-    marker.parent.mkdir(exist_ok=True)
-    def exit_now():
-        try:
-            saved = json.loads(marker.read_text("utf-8"))
-            if saved.get("token") == TOKEN:
-                marker.unlink(missing_ok=True)
-        finally:
-            os._exit(0)  # Closing the Job handle also ends all owned Edge children.
 
-    browser = None
-    with StartupMutex():
-        if not prepare_port(marker, ROOT):
-            return
-        _load_state()
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-        server.daemon_threads = True
-        server.exit_callback = exit_now
-        server.browser = None
-        marker.write_text(json.dumps({"app": APP_NAME, "root": str(ROOT),
-                                      "pid": os.getpid(), "identity": process_identity(os.getpid()),
-                                      "token": TOKEN}), encoding="utf-8")
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        if not args.no_window:
-            edge = _edge_path()
-            if edge is None:
-                raise RuntimeError("Microsoft Edge is required for the desktop window")
-            browser = NativeBrowser(edge, OUTPUT / "browser-profile")
-            server.browser = browser
-    if browser:
-        monitor_browser(browser, client, exit_now)
-    else:
+    paths = AppPaths(data_dir=args.data_dir)
+    try:
+        paths.startup_log.write_text(
+            f"{APP_NAME} v{APP_VERSION}\nAPP_DIR={APP_DIR}\nDATA_DIR={paths.data_dir}\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    queue = QueueManager(paths)
+    worker = BackgroundOCRWorker(queue, paths)
+    bridge = DesktopBridge()
+
+    port = pick_free_port("127.0.0.1")
+    url = f"http://127.0.0.1:{port}/"
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(paths, queue, worker, bridge))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    worker.start()
+
+    def _shutdown() -> None:
+        worker.stop()
+        server.shutdown()
+        os._exit(0)
+
+    if args.no_window:
+        print(f"{APP_NAME} v{APP_VERSION} serving at {url}")
         threading.Event().wait()
+    else:
+        launch_native_window(
+            url=url,
+            icon_path=ASSETS_DIR / "icon.ico",
+            bridge=bridge,
+            on_closed=_shutdown,
+            debug=args.debug,
+        )
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
-        import traceback
-        OUTPUT.mkdir(parents=True, exist_ok=True)
-        (OUTPUT / "startup.log").write_text(traceback.format_exc(), encoding="utf-8")
-        if sys.stderr:
-            traceback.print_exc()
-        else:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, f"Unable to start. See {OUTPUT / 'startup.log'}",
-                                           APP_NAME, 16)
-        sys.exit(1)
+        log_path = _APP_ROOT / "startup_error.log"
+        try:
+            data_log = Path(os.environ.get("LOCALAPPDATA", str(_APP_ROOT))) / "TNCSC_ID_Card_Studio" / "logs" / "startup.log"
+            data_log.parent.mkdir(parents=True, exist_ok=True)
+            log_path = data_log
+        except OSError:
+            pass
+        try:
+            log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
+        raise
